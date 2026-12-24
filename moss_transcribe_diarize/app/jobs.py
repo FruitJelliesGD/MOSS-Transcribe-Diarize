@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import queue
 import shutil
 import threading
@@ -20,6 +21,7 @@ from moss_transcribe_diarize.subtitle import (
     subtitle_segments_from_transcript,
     write_text,
 )
+from moss_transcribe_diarize.longform import LongformOptions, LongformTranscriber
 
 from .ffmpeg import burn_ass_subtitles, detect_ffmpeg, probe_video_size
 from .model_runner import ModelRunner
@@ -55,6 +57,13 @@ class JobRecord:
     generated_tokens: int | None = None
     elapsed_sec: float | None = None
     subtitle_style: dict[str, Any] = field(default_factory=dict)
+    window_seconds: float = 180.0
+    overlap_seconds: float = 30.0
+    windows_total: int | None = None
+    windows_completed: int | None = None
+    attempts: int | None = None
+    retries: int | None = None
+    truncated: bool = False
 
     @property
     def raw_transcript_path(self) -> Path:
@@ -82,23 +91,25 @@ class JobRecord:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
-        possibly_truncated = (
-            self.generated_tokens is not None
-            and self.max_new_tokens > 0
-            and self.generated_tokens >= self.max_new_tokens
-        )
         data["inference"] = {
             "prompt": self.inference_prompt,
             "max_length": self.max_length,
             "max_new_tokens": self.max_new_tokens,
             "decoding": self.decoding,
             "temperature": self.temperature,
+            "window_seconds": self.window_seconds,
+            "overlap_seconds": self.overlap_seconds,
         }
         data["usage"] = {
             "prompt_tokens": self.prompt_len,
             "generated_tokens": self.generated_tokens,
             "max_new_tokens": self.max_new_tokens,
-            "possibly_truncated": possibly_truncated,
+            "possibly_truncated": self.truncated,
+            "complete": self.status in {"waiting_review", "rendering", "done"} and not self.truncated,
+            "windows_total": self.windows_total,
+            "windows_completed": self.windows_completed,
+            "attempts": self.attempts,
+            "retries": self.retries,
             "elapsed_sec": self.elapsed_sec,
         }
         data["files"] = {
@@ -134,6 +145,13 @@ class JobRecord:
             generated_tokens=data.get("generated_tokens"),
             elapsed_sec=data.get("elapsed_sec"),
             subtitle_style=dict(data.get("subtitle_style") or {}),
+            window_seconds=float(data.get("window_seconds") or 180.0),
+            overlap_seconds=float(data.get("overlap_seconds", 30.0)),
+            windows_total=data.get("windows_total"),
+            windows_completed=data.get("windows_completed"),
+            attempts=data.get("attempts"),
+            retries=data.get("retries"),
+            truncated=bool(data.get("truncated", False)),
         )
 
 
@@ -148,6 +166,8 @@ class JobManager:
         max_new_tokens: int,
         decoding: str = "greedy",
         temperature: float | None = None,
+        window_seconds: float = 180.0,
+        overlap_seconds: float = 30.0,
     ):
         self.runs_dir = Path(runs_dir)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
@@ -157,6 +177,8 @@ class JobManager:
         self.max_new_tokens = max_new_tokens
         self.decoding = decoding
         self.temperature = temperature
+        self.window_seconds = float(window_seconds)
+        self.overlap_seconds = float(overlap_seconds)
         self._jobs: dict[str, JobRecord] = {}
         self._queue: queue.Queue[str] = queue.Queue()
         self._render_lock = threading.Lock()
@@ -175,6 +197,8 @@ class JobManager:
         max_new_tokens: int | None = None,
         decoding: str | None = None,
         temperature: float | None = None,
+        window_seconds: float | None = None,
+        overlap_seconds: float | None = None,
     ) -> JobRecord:
         options = self._resolve_inference_options(
             prompt=prompt,
@@ -182,6 +206,8 @@ class JobManager:
             max_new_tokens=max_new_tokens,
             decoding=decoding,
             temperature=temperature,
+            window_seconds=window_seconds,
+            overlap_seconds=overlap_seconds,
         )
         job_id = uuid.uuid4().hex[:12]
         source_path = Path(source_path)
@@ -203,6 +229,8 @@ class JobManager:
             decoding=options["decoding"],
             temperature=options["temperature"],
             model=self.model_runner.model_path,
+            window_seconds=options["window_seconds"],
+            overlap_seconds=options["overlap_seconds"],
         )
         self._jobs[job.id] = job
         self._save_job(job)
@@ -218,6 +246,8 @@ class JobManager:
         max_new_tokens: int | None = None,
         decoding: str | None = None,
         temperature: float | None = None,
+        window_seconds: float | None = None,
+        overlap_seconds: float | None = None,
     ) -> tuple[JobRecord, Path]:
         options = self._resolve_inference_options(
             prompt=prompt,
@@ -225,6 +255,8 @@ class JobManager:
             max_new_tokens=max_new_tokens,
             decoding=decoding,
             temperature=temperature,
+            window_seconds=window_seconds,
+            overlap_seconds=overlap_seconds,
         )
         job_id = uuid.uuid4().hex[:12]
         suffix = Path(filename).suffix or ".media"
@@ -244,6 +276,8 @@ class JobManager:
             decoding=options["decoding"],
             temperature=options["temperature"],
             model=self.model_runner.model_path,
+            window_seconds=options["window_seconds"],
+            overlap_seconds=options["overlap_seconds"],
         )
         self._jobs[job.id] = job
         self._save_job(job)
@@ -261,6 +295,8 @@ class JobManager:
         max_new_tokens: int | None = None,
         decoding: str | None = None,
         temperature: float | None = None,
+        window_seconds: float | None = None,
+        overlap_seconds: float | None = None,
     ) -> JobRecord:
         source = self.get_job(job_id)
         input_path = Path(source.input_path)
@@ -274,6 +310,8 @@ class JobManager:
             max_new_tokens=source.max_new_tokens if max_new_tokens is None else max_new_tokens,
             decoding=source.decoding if decoding is None else decoding,
             temperature=source.temperature if temperature is None else temperature,
+            window_seconds=source.window_seconds if window_seconds is None else window_seconds,
+            overlap_seconds=source.overlap_seconds if overlap_seconds is None else overlap_seconds,
         )
 
     def list_jobs(self) -> list[JobRecord]:
@@ -287,7 +325,7 @@ class JobManager:
 
     def delete_job(self, job_id: str) -> None:
         job = self.get_job(job_id)
-        if job.status in {"queued", "loading_model", "transcribing", "postprocessing", "rendering"}:
+        if job.status in {"queued", "loading_model", "preparing_audio", "transcribing", "merging", "postprocessing", "rendering"}:
             raise JobManagerError("job_running", "Cannot delete a job while it is running.")
         self._jobs.pop(job_id, None)
         shutil.rmtree(job.job_dir, ignore_errors=True)
@@ -362,7 +400,7 @@ class JobManager:
                 job = JobRecord.from_dict(data)
                 if not job.job_dir:
                     job.job_dir = str(path.parent)
-                if job.status in {"queued", "loading_model", "transcribing", "postprocessing", "rendering"}:
+                if job.status in {"queued", "loading_model", "preparing_audio", "transcribing", "merging", "postprocessing", "rendering"}:
                     job.status = "failed"
                     job.progress = 1.0
                     job.error = "Interrupted by previous server shutdown."
@@ -382,17 +420,30 @@ class JobManager:
                 save = generated_tokens is None or self._should_save_live_progress(job.id)
                 self._set_status(job, status, progress if progress is not None else job.progress, save=save)
 
-            result = self.model_runner.transcribe(
+            transcriber = LongformTranscriber(
+                self.model_runner,
+                options=LongformOptions(
+                    window_seconds=job.window_seconds,
+                    overlap_seconds=job.overlap_seconds,
+                    max_new_tokens=job.max_new_tokens,
+                ),
+                workspace=job.job_dir,
+            )
+            result = transcriber.transcribe(
                 job.input_path,
                 prompt=job.inference_prompt,
                 max_length=job.max_length,
-                max_new_tokens=job.max_new_tokens,
                 decoding=job.decoding,
                 temperature=job.temperature,
                 status_callback=update,
             )
             job.generated_tokens = result.generated_tokens
-            self._set_status(job, "postprocessing", 0.85, error=None)
+            job.windows_total = result.windows_total
+            job.windows_completed = result.windows_completed
+            job.attempts = result.attempts
+            job.retries = result.retries
+            job.truncated = result.finish_reason == "length"
+            self._set_status(job, "postprocessing", 0.88, error=None)
             job.raw_transcript_path.write_text(result.text, encoding="utf-8")
             segments = subtitle_segments_from_transcript(result.text, postprocess=False)
             self._write_subtitle_files(job, segments)
@@ -401,6 +452,7 @@ class JobManager:
             self._set_status(job, "waiting_review", 0.95, error=None)
             self._progress_save_times.pop(job.id, None)
         except Exception as exc:
+            job.truncated = False
             self._set_status(job, "failed", 1.0, error=str(exc))
             self._progress_save_times.pop(job.id, None)
 
@@ -460,6 +512,8 @@ class JobManager:
         max_new_tokens: int | None,
         decoding: str | None,
         temperature: float | None,
+        window_seconds: float | None = None,
+        overlap_seconds: float | None = None,
     ) -> dict[str, Any]:
         prompt_value = self.prompt if prompt is None or not prompt.strip() else prompt
         max_length_value = self.max_length if max_length is None else int(max_length)
@@ -481,12 +535,28 @@ class JobManager:
             if temperature_value <= 0:
                 raise JobManagerError("invalid_temperature", "temperature must be greater than 0.")
 
+        window_seconds_value = self.window_seconds if window_seconds is None else float(window_seconds)
+        overlap_seconds_value = self.overlap_seconds if overlap_seconds is None else float(overlap_seconds)
+        if not math.isfinite(window_seconds_value) or not (window_seconds_value > 0):
+            raise JobManagerError("invalid_window_seconds", "window_seconds must be greater than 0.")
+        if (
+            not math.isfinite(overlap_seconds_value)
+            or overlap_seconds_value < 0
+            or overlap_seconds_value >= window_seconds_value
+        ):
+            raise JobManagerError(
+                "invalid_overlap_seconds",
+                "overlap_seconds must be non-negative and smaller than window_seconds.",
+            )
+
         return {
             "prompt": prompt_value,
             "max_length": max_length_value,
             "max_new_tokens": max_new_tokens_value,
             "decoding": decoding_value,
             "temperature": temperature_value,
+            "window_seconds": window_seconds_value,
+            "overlap_seconds": overlap_seconds_value,
         }
 
     def _touch(self, job: JobRecord, *, error: str | None = None, save: bool = True) -> None:

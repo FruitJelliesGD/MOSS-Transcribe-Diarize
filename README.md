@@ -450,6 +450,24 @@ mtd-subtitle /path/to/input.mp4 \
   --render
 ```
 
+### Long videos and the GPU-memory budget
+
+`mtd-subtitle` and `mtd-subtitle-web` now decode media incrementally to disk and feed the model finite windows instead of one full recording. A call receives at most 180 seconds by default, adjacent windows overlap for 30 seconds, each call can output at most 4096 tokens, and calls run one at a time. With a fixed configuration, peak GPU memory depends on **the model weights plus one window**, not on video duration. The weights themselves must still fit on the GPU.
+
+```bash
+mtd-subtitle /path/to/long-lecture.mp4 \
+  --window-seconds 180 \
+  --overlap-seconds 30 \
+  --max-new-tokens 4096
+```
+
+- `--window-seconds` caps the audio in one model call and is the main GPU-memory control. Smaller windows use less memory.
+- `--overlap-seconds` keeps context across window boundaries. The overlap is used to de-duplicate stitched text, replace a sentence cut off at a window edge, and align local speaker labels with adjacent windows. Local labels without sufficient overlap evidence are kept as new identities rather than guessed to be the same person; they can be renamed in the Web editor.
+- `--max-new-tokens` and `--max-len` are **per-window** budgets, not totals for the whole video. The HF backend enforces both input and output sides; for vLLM, the deployed server controls its context limit. If a window reaches its output or context limit, its partial result is discarded and the window is split and retried. If it still cannot fit at the smallest window, the job fails explicitly instead of marking incomplete subtitles as finished.
+- The Web app exposes seconds per window and overlap in its inference settings. These values are saved with the job and reused by rerun.
+
+The canonical mono 16 kHz PCM spool takes about 115 MB per hour of media; subtitles and transcript files also grow with duration, but do not consume GPU memory. Temporary windows, the canonical spool, and retry files are removed when the job ends. The vLLM backend uses the same window coordinator and only uploads one bounded window at a time.
+
 ## Citation
 
 If you use MOSS-Transcribe-Diarize, please cite the technical report:

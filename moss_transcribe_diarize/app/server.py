@@ -1,4 +1,5 @@
 import json
+import mimetypes
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ ERROR_STATUS_CODES = {
     "invalid_decoding": 400,
     "invalid_max_length": 400,
     "invalid_max_new_tokens": 400,
+    "invalid_window_seconds": 400,
+    "invalid_overlap_seconds": 400,
     "invalid_temperature": 400,
     "ffmpeg_unavailable": 503,
     "subtitles_unavailable": 503,
@@ -34,7 +37,7 @@ def create_app(
     dtype: str = "bf16",
     prompt: str = DEFAULT_PROMPT,
     max_length: int = 131072,
-    max_new_tokens: int = 2048,
+    max_new_tokens: int = 4096,
     decoding: str = "greedy",
     temperature: float | None = None,
     backend: str = "hf",
@@ -42,6 +45,8 @@ def create_app(
     vllm_model: str | None = None,
     vllm_api_key: str | None = None,
     vllm_timeout: float = 600.0,
+    window_seconds: float = 180.0,
+    overlap_seconds: float = 30.0,
 ):
     try:
         from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -51,6 +56,10 @@ def create_app(
         raise RuntimeError("Install fastapi, uvicorn, and python-multipart to run the local web app.") from exc
 
     app = FastAPI(title="MOSS Subtitle Studio")
+    # Browsers require a JavaScript MIME type for ES modules. Some Windows
+    # installations map .js to application/javascript instead of the value the
+    # rest of the app and its API contract use.
+    mimetypes.add_type("text/javascript", ".js")
     app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
     if backend == "vllm":
         if not vllm_base_url:
@@ -71,6 +80,8 @@ def create_app(
         max_new_tokens=max_new_tokens,
         decoding=decoding,
         temperature=temperature,
+        window_seconds=window_seconds,
+        overlap_seconds=overlap_seconds,
     )
     app.state.manager = manager
 
@@ -99,6 +110,8 @@ def create_app(
                 "max_new_tokens": manager.max_new_tokens,
                 "decoding": manager.decoding,
                 "temperature": manager.temperature,
+                "window_seconds": manager.window_seconds,
+                "overlap_seconds": manager.overlap_seconds,
             },
         }
 
@@ -114,6 +127,8 @@ def create_app(
         max_len: int | None = Form(None),
         decoding: str | None = Form(None),
         temperature: float | None = Form(None),
+        window_seconds: float | None = Form(None),
+        overlap_seconds: float | None = Form(None),
     ):
         try:
             job, input_path = manager.create_job_for_upload(
@@ -123,6 +138,8 @@ def create_app(
                 max_new_tokens=max_new_tokens,
                 decoding=decoding,
                 temperature=temperature,
+                window_seconds=window_seconds,
+                overlap_seconds=overlap_seconds,
             )
         except JobManagerError as exc:
             return manager_error_response(exc)
@@ -171,6 +188,8 @@ def create_app(
                 max_new_tokens=payload.get("max_new_tokens"),
                 decoding=payload.get("decoding"),
                 temperature=payload.get("temperature"),
+                window_seconds=payload.get("window_seconds"),
+                overlap_seconds=payload.get("overlap_seconds"),
             )
             return job.to_dict()
         except JobManagerError as exc:

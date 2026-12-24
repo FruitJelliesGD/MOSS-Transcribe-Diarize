@@ -77,6 +77,11 @@ class TranscriptionResult:
     temperature: float | None
     top_p: float | None = None
     top_k: int | None = None
+    finish_reason: str | None = None
+    windows_total: int | None = None
+    windows_completed: int | None = None
+    attempts: int | None = None
+    retries: int | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -90,6 +95,11 @@ class TranscriptionResult:
             "temperature": self.temperature,
             "top_p": self.top_p,
             "top_k": self.top_k,
+            "finish_reason": self.finish_reason,
+            "windows_total": self.windows_total,
+            "windows_completed": self.windows_completed,
+            "attempts": self.attempts,
+            "retries": self.retries,
         }
 
 
@@ -186,6 +196,7 @@ class ModelRunner:
                 temperature=temperature if do_sample else None,
                 top_p=top_p if do_sample else None,
                 top_k=top_k if do_sample else None,
+                finish_reason=result.get("finish_reason"),
             )
 
     def _ensure_loaded(self) -> None:

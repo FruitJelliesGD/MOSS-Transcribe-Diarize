@@ -23,8 +23,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--dtype", default="bf16")
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
-    parser.add_argument("--max-new-tokens", type=int, default=2048)
-    parser.add_argument("--max-len", type=int, default=131072)
+    parser.add_argument("--max-new-tokens", type=int, default=4096, help="Output token budget for each analysis window.")
+    parser.add_argument("--max-len", type=int, default=131072, help="Input plus output context limit for each analysis window.")
+    parser.add_argument("--window-seconds", type=float, default=180.0, help="Maximum audio duration per model call.")
+    parser.add_argument("--overlap-seconds", type=float, default=30.0, help="Overlap between adjacent windows for speaker and boundary reconciliation.")
     parser.add_argument("--decoding", choices=["greedy", "sample"], default="greedy")
     parser.add_argument("--temperature", type=float, default=1.0)
     return parser.parse_args()
@@ -52,6 +54,8 @@ def main() -> None:
         vllm_model=args.vllm_model,
         vllm_api_key=args.vllm_api_key,
         vllm_timeout=args.vllm_timeout,
+        window_seconds=args.window_seconds,
+        overlap_seconds=args.overlap_seconds,
     )
     uvicorn.run(app, host=args.host, port=args.port)
 

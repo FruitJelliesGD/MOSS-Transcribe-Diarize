@@ -7,7 +7,7 @@ import {
   tp,
 } from './i18n.js';
 
-const RUNNING_STATES = new Set(['queued', 'loading_model', 'transcribing', 'postprocessing', 'rendering']);
+const RUNNING_STATES = new Set(['queued', 'loading_model', 'preparing_audio', 'transcribing', 'merging', 'postprocessing', 'rendering']);
 const EDIT_STATES = new Set(['waiting_review', 'rendering', 'done']);
 const TERMINAL_STATES = new Set(['waiting_review', 'done', 'failed', 'cancelled']);
 const fileInput = document.querySelector('#file');
@@ -17,6 +17,8 @@ const promptInput = document.querySelector('#prompt');
 const advancedDetails = document.querySelector('.advanced');
 const maxNewTokensInput = document.querySelector('#maxNewTokens');
 const maxLenInput = document.querySelector('#maxLen');
+const windowSecondsInput = document.querySelector('#windowSeconds');
+const overlapSecondsInput = document.querySelector('#overlapSeconds');
 const decodingSelect = document.querySelector('#decoding');
 const temperatureInput = document.querySelector('#temperature');
 const uploadBtn = document.querySelector('#upload');
@@ -130,6 +132,8 @@ function applyInferenceDefaults(defaults) {
   if (!promptInput.value && defaults.prompt) promptInput.value = defaults.prompt;
   if (defaults.max_new_tokens) maxNewTokensInput.value = defaults.max_new_tokens;
   if (defaults.max_length) maxLenInput.value = defaults.max_length;
+  if (defaults.window_seconds) windowSecondsInput.value = defaults.window_seconds;
+  if (defaults.overlap_seconds != null) overlapSecondsInput.value = defaults.overlap_seconds;
   if (defaults.decoding) decodingSelect.value = defaults.decoding;
   if (defaults.temperature) temperatureInput.value = defaults.temperature;
   updateDecodingControls();
@@ -266,6 +270,8 @@ uploadBtn.addEventListener('click', async () => {
   form.append('prompt', promptInput.value);
   if (maxNewTokensInput.value) form.append('max_new_tokens', maxNewTokensInput.value);
   if (maxLenInput.value) form.append('max_len', maxLenInput.value);
+  if (windowSecondsInput.value) form.append('window_seconds', windowSecondsInput.value);
+  if (overlapSecondsInput.value) form.append('overlap_seconds', overlapSecondsInput.value);
   form.append('decoding', decodingSelect.value);
   if (temperatureInput.value) form.append('temperature', temperatureInput.value);
   uploadBtn.disabled = true;
@@ -574,6 +580,8 @@ function showRerunDraft(job) {
     ? Math.max(currentMax * 2, currentMax + 512)
     : currentMax || '';
   maxLenInput.value = inference.max_length || '';
+  windowSecondsInput.value = inference.window_seconds || 180;
+  overlapSecondsInput.value = inference.overlap_seconds != null ? inference.overlap_seconds : 30;
   decodingSelect.value = inference.decoding || 'greedy';
   temperatureInput.value = inference.temperature == null ? '1.0' : inference.temperature;
   updateDecodingControls();
@@ -591,6 +599,8 @@ async function startRerunDraft() {
     prompt: promptInput.value,
     max_new_tokens: Number(maxNewTokensInput.value || 0),
     max_len: Number(maxLenInput.value || 0),
+    window_seconds: Number(windowSecondsInput.value || 180),
+    overlap_seconds: overlapSecondsInput.value === '' ? 30 : Number(overlapSecondsInput.value),
     decoding: decodingSelect.value,
   };
   if (temperatureInput.value) payload.temperature = Number(temperatureInput.value);
@@ -1037,13 +1047,13 @@ function renderDownloads(status) {
 function jobSummary(job) {
   const inference = job.inference || {};
   const temp = inference.temperature ? (' · temp ' + inference.temperature) : '';
-  return tokenUsageSummary(job) + ' · max_len ' + inference.max_length + ' · ' + inference.decoding + temp;
+  return tokenUsageSummary(job) + ' · ' + inference.window_seconds + 's/' + inference.overlap_seconds + 's · max_len ' + inference.max_length + ' · ' + inference.decoding + temp;
 }
 
 function parameterSummary(job) {
   const inference = job.inference || {};
   const temp = inference.temperature ? (' · temp ' + inference.temperature) : '';
-  return 'max_len ' + inference.max_length + ' · ' + inference.decoding + temp;
+  return (inference.window_seconds || '?') + 's window / ' + (inference.overlap_seconds || 0) + 's overlap · max_len ' + inference.max_length + ' · ' + inference.decoding + temp;
 }
 
 function tokenUsageSummary(job) {
@@ -1052,6 +1062,16 @@ function tokenUsageSummary(job) {
   const maxNewTokens = usage.max_new_tokens || inference.max_new_tokens || 0;
   if (usage.generated_tokens == null) return t('usage.pending', { max: maxNewTokens });
   const prompt = usage.prompt_tokens == null ? '' : t('usage.prompt', { prompt: usage.prompt_tokens });
+  if (usage.windows_total) {
+    return t('usage.windows', {
+      generated: usage.generated_tokens,
+      total: usage.windows_total,
+      completed: usage.windows_completed,
+      attempts: usage.attempts || usage.windows_completed,
+      prompt,
+    });
+  }
+  if (usage.windows_total == null && inference.window_seconds) return t('usage.windowProgress', { generated: usage.generated_tokens });
   return t('usage.generated', { generated: usage.generated_tokens, max: maxNewTokens, prompt });
 }
 

@@ -199,8 +199,19 @@ def generate_transcription(
     if input_callback is not None:
         input_callback(prompt_len)
     generation_config = copy.deepcopy(model.generation_config)
+    effective_max_new_tokens = max_new_tokens
+    if effective_max_new_tokens is not None and max_length and max_length > 0:
+        # ``max_length`` is the budget for the entire per-window sequence, not
+        # only the prompt. A window that cannot fit both parts is shortened by
+        # the longform coordinator and retried.
+        remaining = int(max_length) - prompt_len
+        if remaining <= 0:
+            raise ValueError(
+                f"Prompt/audio sequence consumes max_length={max_length}; no room remains for generated tokens"
+            )
+        effective_max_new_tokens = min(int(effective_max_new_tokens), remaining)
     if max_new_tokens is not None:
-        generation_config.max_new_tokens = max_new_tokens
+        generation_config.max_new_tokens = effective_max_new_tokens
     generation_config.do_sample = do_sample
     if do_sample and temperature is not None:
         generation_config.temperature = temperature
@@ -239,4 +250,9 @@ def generate_transcription(
         "text": text,
         "prompt_len": prompt_len,
         "generated_tokens": int(generated_ids.numel()),
+        "finish_reason": (
+            "length"
+            if effective_max_new_tokens is not None and int(generated_ids.numel()) >= int(effective_max_new_tokens)
+            else "stop"
+        ),
     }
