@@ -90,8 +90,11 @@ def _same_utterance(left: _Candidate, right: _Candidate) -> bool:
     # left/right context. A single speaker cannot produce two long overlapping
     # turns, so high temporal overlap is duplicate evidence even when wording
     # changes. Keep the stronger transcript instead of emitting both.
-    shorter = min(left.end - left.start, right.end - right.start)
-    return overlap > 0 and shorter > 0 and overlap / shorter >= 0.65
+    longer = max(left.end - left.start, right.end - right.start)
+    # Measure against the longer span. A short, different utterance nested in a
+    # longer turn must survive (overlap / longer is tiny), while two comparable
+    # views of the same audio still pass (overlap / longer is high).
+    return overlap > 0 and longer > 0 and overlap / longer >= 0.65
 
 
 def _assign_global_speakers(windows: list[WindowTranscript]) -> list[list[tuple[TranscriptSegment, int]]]:

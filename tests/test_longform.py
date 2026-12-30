@@ -369,6 +369,33 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(len(deployment), 1)
         self.assertEqual(deployment[0].speaker, "S01")
 
+    def test_short_distinct_utterance_nested_in_a_longer_turn_is_not_deleted(self):
+        first = self.window(
+            0,
+            0,
+            90,
+            [
+                (70, 71, "S01", "important correction"),
+                (80, 81, "S01", "bridge words for speaker evidence"),
+            ],
+            media_end=150,
+        )
+        second = self.window(
+            1,
+            60,
+            150,
+            [
+                (10, 20, "S01", "long generic monologue with completely different words"),
+                (20, 21, "S01", "bridge words for speaker evidence"),
+            ],
+            media_end=150,
+        )
+        merged = assemble_window_transcripts([first, second])
+        texts = [segment.text for segment in merged]
+        self.assertIn("important correction", texts)
+        self.assertTrue(any(text.startswith("long generic monologue") for text in texts))
+        self.assertEqual({segment.speaker for segment in merged}, {"S01"})
+
 
 class BoundaryParserTest(unittest.TestCase):
     def test_only_longform_close_accepts_a_missing_end_timestamp(self):

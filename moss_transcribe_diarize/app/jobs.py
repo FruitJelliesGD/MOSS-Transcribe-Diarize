@@ -410,8 +410,10 @@ class JobManager:
                     default_window_seconds=self.window_seconds,
                     default_overlap_seconds=self.overlap_seconds,
                 )
-                if not job.job_dir:
-                    job.job_dir = str(path.parent)
+                # The directory containing job.json is authoritative. Do not
+                # trust a stored path to choose where state is written or which
+                # temporary directories are cleaned.
+                job.job_dir = str(path.parent)
                 if job.status in {"queued", "loading_model", "preparing_audio", "transcribing", "merging", "postprocessing", "rendering"}:
                     job.status = "failed"
                     job.progress = 1.0
@@ -590,10 +592,19 @@ class JobManager:
         self._progress_save_times[job_id] = now
         return True
 
-    @staticmethod
-    def _cleanup_longform_workdirs(job: JobRecord) -> None:
+    def _cleanup_longform_workdirs(self, job: JobRecord) -> None:
         if not job.job_dir:
             return
-        for child in Path(job.job_dir).glob("mtd-longform-*"):
-            if child.is_dir():
+        runs_dir = self.runs_dir.resolve()
+        job_dir = Path(job.job_dir).resolve()
+        try:
+            job_dir.relative_to(runs_dir)
+        except ValueError:
+            return
+        if job_dir == runs_dir:
+            return
+        for child in job_dir.glob("mtd-longform-*"):
+            if child.is_symlink():
+                continue
+            if child.is_dir() and child.resolve().parent == job_dir:
                 shutil.rmtree(child, ignore_errors=True)

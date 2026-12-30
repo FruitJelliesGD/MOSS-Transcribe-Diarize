@@ -280,6 +280,11 @@ class AppApiTest(unittest.TestCase):
             for key in ("window_seconds", "overlap_seconds"):
                 data.pop(key, None)
                 data["inference"].pop(key, None)
+            outside = Path(tmpdir) / "outside"
+            victim = outside / "mtd-longform-victim"
+            victim.mkdir(parents=True)
+            (victim / "do-not-delete.txt").write_text("keep", encoding="utf-8")
+            data["job_dir"] = str(outside)
             job.job_path.write_text(json.dumps(data), encoding="utf-8")
             leftover = Path(job.job_dir) / "mtd-longform-crashed"
             leftover.mkdir()
@@ -298,6 +303,7 @@ class AppApiTest(unittest.TestCase):
             self.assertEqual(reloaded.window_seconds, 60)
             self.assertEqual(reloaded.overlap_seconds, 10)
             self.assertFalse(leftover.exists())
+            self.assertTrue((victim / "do-not-delete.txt").exists())
 
 
 if __name__ == "__main__":
