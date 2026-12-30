@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from moss_transcribe_diarize.cancellation import CancellationToken, TaskCancelled
 from moss_transcribe_diarize.subtitle import (
     SubtitleSegment,
     SubtitleStyle,
@@ -24,11 +25,40 @@ from moss_transcribe_diarize.subtitle import (
 )
 from moss_transcribe_diarize.longform import LongformOptions, LongformTranscriber
 
-from .ffmpeg import burn_ass_subtitles, detect_ffmpeg, probe_video_size
+from .ffmpeg import burn_ass_subtitles, detect_ffmpeg, has_video_stream, probe_video_size
 from .model_runner import ModelRunner
+from .waveform import WAVEFORM_BUCKETS, compute_waveform
 
 
 TERMINAL_STATES = {"waiting_review", "done", "failed", "cancelled"}
+RUNNING_STATES = {
+    "queued",
+    "loading_model",
+    "preparing_audio",
+    "transcribing",
+    "reidentifying",
+    "merging",
+    "postprocessing",
+    "rendering",
+}
+DOWNLOAD_SUFFIXES = {
+    "json": ".json",
+    "segments": ".json",
+    "srt": ".srt",
+    "ass": ".ass",
+    "mp4": ".mp4",
+    "transcript": ".txt",
+}
+
+
+def _download_stem(media_name: str) -> str:
+    name = str(media_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    stem = Path(name).stem.strip()
+    cleaned = "".join(
+        "_" if ord(char) < 32 or char in '<>:"/\\|?*' else char
+        for char in stem
+    ).rstrip(" .")
+    return cleaned or "subtitle"
 
 
 class JobManagerError(Exception):
@@ -96,6 +126,13 @@ class JobRecord:
     def job_path(self) -> Path:
         return Path(self.job_dir) / "job.json"
 
+    def download_filename(self, kind: str) -> str:
+        try:
+            suffix = DOWNLOAD_SUFFIXES[kind]
+        except KeyError:
+            raise KeyError(f"Unsupported download kind: {kind}") from None
+        return f"{_download_stem(self.media_name)}{suffix}"
+
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["inference"] = {
@@ -113,6 +150,13 @@ class JobRecord:
             "prompt_tokens": self.prompt_len,
             "generated_tokens": self.generated_tokens,
             "max_new_tokens": self.max_new_tokens,
+            "tokens_per_sec": (
+                self.generated_tokens / self.elapsed_sec
+                if self.generated_tokens is not None
+                and self.elapsed_sec is not None
+                and self.elapsed_sec > 0
+                else None
+            ),
             "possibly_truncated": self.truncated,
             "complete": self.status in {"waiting_review", "rendering", "done"} and not self.truncated,
             "windows_total": self.windows_total,
@@ -131,6 +175,7 @@ class JobRecord:
             "srt": str(self.srt_path),
             "ass": str(self.ass_path),
             "mp4": str(self.output_path),
+            "mp4_available": self.output_path.is_file(),
         }
         return data
 
@@ -219,8 +264,12 @@ class JobManager:
         self.speaker_reid = bool(speaker_reid)
         self.speaker_reid_threshold = speaker_reid_threshold
         self._jobs: dict[str, JobRecord] = {}
+        self._state_lock = threading.RLock()
+        self._cancel_tokens: dict[str, CancellationToken] = {}
+        self._pending_job_cleanups: set[Path] = set()
         self._queue: queue.Queue[str] = queue.Queue()
         self._render_lock = threading.Lock()
+        self._waveform_lock = threading.Lock()
         self._progress_save_times: dict[str, float] = {}
         self._load_existing_jobs()
         self._worker = threading.Thread(target=self._worker_loop, name="mtd-job-worker", daemon=True)
@@ -277,9 +326,11 @@ class JobManager:
             speaker_reid=options["speaker_reid"],
             speaker_reid_threshold=options["speaker_reid_threshold"],
         )
-        self._jobs[job.id] = job
-        self._save_job(job)
-        self._queue.put(job.id)
+        with self._state_lock:
+            self._jobs[job.id] = job
+            self._cancel_tokens[job.id] = CancellationToken()
+            self._save_job(job)
+            self._queue.put(job.id)
         return job
 
     def create_job_for_upload(
@@ -330,11 +381,14 @@ class JobManager:
             speaker_reid=options["speaker_reid"],
             speaker_reid_threshold=options["speaker_reid_threshold"],
         )
-        self._jobs[job.id] = job
-        self._save_job(job)
+        with self._state_lock:
+            self._jobs[job.id] = job
+            self._cancel_tokens[job.id] = CancellationToken()
+            self._save_job(job)
         return job, input_path
 
     def enqueue(self, job_id: str) -> None:
+        self.get_job(job_id)
         self._queue.put(job_id)
 
     def rerun_job(
@@ -374,20 +428,48 @@ class JobManager:
         )
 
     def list_jobs(self) -> list[JobRecord]:
-        return sorted(self._jobs.values(), key=lambda job: job.updated_at, reverse=True)
+        with self._state_lock:
+            return sorted(self._jobs.values(), key=lambda job: job.updated_at, reverse=True)
+
+    def list_job_dicts(self) -> list[dict[str, Any]]:
+        with self._state_lock:
+            return [job.to_dict() for job in self.list_jobs()]
 
     def get_job(self, job_id: str) -> JobRecord:
-        try:
-            return self._jobs[job_id]
-        except KeyError as exc:
-            raise JobManagerError("job_not_found", f"Unknown job: {job_id}") from exc
+        with self._state_lock:
+            try:
+                return self._jobs[job_id]
+            except KeyError as exc:
+                raise JobManagerError("job_not_found", f"Unknown job: {job_id}") from exc
+
+    def get_job_dict(self, job_id: str) -> dict[str, Any]:
+        with self._state_lock:
+            return self.get_job(job_id).to_dict()
+
+    def cancel_job(self, job_id: str) -> JobRecord:
+        with self._state_lock:
+            job = self.get_job(job_id)
+            if job.status == "cancelled":
+                return job
+            if job.status not in RUNNING_STATES:
+                raise JobManagerError("job_not_running", "The job is not running.")
+            token = self._cancel_tokens.setdefault(job.id, CancellationToken())
+            token.cancel()
+            self._set_status(job, "cancelled", job.progress, error=None)
+            return job
 
     def delete_job(self, job_id: str) -> None:
-        job = self.get_job(job_id)
-        if job.status in {"queued", "loading_model", "preparing_audio", "transcribing", "reidentifying", "merging", "postprocessing", "rendering"}:
-            raise JobManagerError("job_running", "Cannot delete a job while it is running.")
-        self._jobs.pop(job_id, None)
-        shutil.rmtree(job.job_dir, ignore_errors=True)
+        with self._state_lock:
+            job = self.get_job(job_id)
+            if job.status in RUNNING_STATES:
+                raise JobManagerError("job_running", "Cannot delete a job while it is running.")
+            self._jobs.pop(job_id, None)
+            self._cancel_tokens.pop(job_id, None)
+            self._progress_save_times.pop(job_id, None)
+        job_dir = self._validated_job_dir(job.job_dir)
+        if job_dir is not None and not self._remove_job_dir(job_dir):
+            with self._state_lock:
+                self._pending_job_cleanups.add(job_dir)
 
     def list_segments(self, job_id: str) -> list[dict[str, Any]]:
         job = self.get_job(job_id)
@@ -415,10 +497,23 @@ class JobManager:
 
     def render(self, job_id: str, style_payload: dict[str, Any] | None = None) -> JobRecord:
         job = self.get_job(job_id)
+        if job.status == "cancelled":
+            raise JobManagerError("job_not_running", "A cancelled job cannot be rendered.")
         if not detect_ffmpeg().available:
             raise JobManagerError("ffmpeg_unavailable", "ffmpeg and ffprobe are not available on PATH.")
+        if has_video_stream(job.input_path) is False:
+            raise JobManagerError(
+                "no_video_stream",
+                "Cannot burn subtitles into an audio-only input.",
+            )
         if not job.segments_path.exists():
             raise JobManagerError("subtitles_unavailable", "No subtitle segments are available for this job.")
+        with self._state_lock:
+            job = self.get_job(job_id)
+            token = self._cancel_tokens.setdefault(job.id, CancellationToken())
+            if job.status == "cancelled" or token.is_cancelled():
+                raise JobManagerError("job_not_running", "A cancelled job cannot be rendered.")
+            self._set_status(job, "rendering", 0.97, error=None)
         threading.Thread(
             target=self._render_job,
             args=(job.id, SubtitleStyle.from_dict(style_payload)),
@@ -444,12 +539,64 @@ class JobManager:
             raise JobManagerError("file_not_ready", f"File is not ready: {kind}")
         return path
 
+    def download_filename(self, job_id: str, kind: str) -> str:
+        return self.get_job(job_id).download_filename(kind)
+
+    def waveform(self, job_id: str) -> dict[str, Any]:
+        job = self.get_job(job_id)
+        input_path = Path(job.input_path)
+        if not input_path.exists():
+            raise JobManagerError("media_missing", "Media file is missing.")
+        job_dir = self._validated_job_dir(job.job_dir)
+        if job_dir is None:
+            raise JobManagerError("waveform_unavailable", "Could not generate the audio waveform.")
+        cache_path = job_dir / "waveform.json"
+        with self._waveform_lock:
+            if cache_path.exists():
+                try:
+                    data = json.loads(cache_path.read_text(encoding="utf-8"))
+                    if (
+                        data.get("version") == 1
+                        and data.get("buckets") == WAVEFORM_BUCKETS
+                        and len(data.get("peaks") or []) == WAVEFORM_BUCKETS
+                    ):
+                        return data
+                except (OSError, ValueError, TypeError):
+                    pass
+            try:
+                data = compute_waveform(input_path)
+            except Exception as exc:
+                raise JobManagerError(
+                    "waveform_unavailable",
+                    "Could not generate the audio waveform.",
+                ) from exc
+            data["version"] = 1
+            try:
+                cache_path.write_text(
+                    json.dumps(data, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            return data
+
     def _worker_loop(self) -> None:
         while True:
             job_id = self._queue.get()
             try:
-                self._process_job(self.get_job(job_id))
+                with self._state_lock:
+                    job = self._jobs.get(job_id)
+                    token = self._cancel_tokens.get(job_id)
+                if job is None:
+                    continue
+                token = token or self._cancel_token_for(job_id)
+                if job.status == "cancelled" or token.is_cancelled():
+                    self._progress_save_times.pop(job_id, None)
+                    self._cleanup_longform_workdirs(job)
+                    continue
+                self._process_job(job, token)
             finally:
+                self._retry_pending_job_cleanups()
                 self._queue.task_done()
 
     def _load_existing_jobs(self) -> None:
@@ -465,7 +612,7 @@ class JobManager:
                 # trust a stored path to choose where state is written or which
                 # temporary directories are cleaned.
                 job.job_dir = str(path.parent)
-                if job.status in {"queued", "loading_model", "preparing_audio", "transcribing", "reidentifying", "merging", "postprocessing", "rendering"}:
+                if job.status in RUNNING_STATES:
                     job.status = "failed"
                     job.progress = 1.0
                     job.error = "Interrupted by previous server shutdown."
@@ -476,16 +623,28 @@ class JobManager:
             except Exception:
                 continue
 
-    def _process_job(self, job: JobRecord) -> None:
+    def _process_job(self, job: JobRecord, token: CancellationToken) -> None:
         try:
+            self._assert_job_active(job, token)
             self._cleanup_longform_workdirs(job)
+            started_at = time.time()
+
             def update(status: str, progress: float | None, generated_tokens: int | None = None) -> None:
-                if status == "transcribing" and job.generated_tokens is None:
-                    job.generated_tokens = 0
-                if generated_tokens is not None:
-                    job.generated_tokens = generated_tokens
-                save = generated_tokens is None or self._should_save_live_progress(job.id)
-                self._set_status(job, status, progress if progress is not None else job.progress, save=save)
+                with self._state_lock:
+                    self._assert_job_active(job, token)
+                    if status == "transcribing" and job.generated_tokens is None:
+                        job.generated_tokens = 0
+                    if generated_tokens is not None:
+                        job.generated_tokens = generated_tokens
+                    job.elapsed_sec = max(0.0, time.time() - started_at)
+                    save = generated_tokens is None or self._should_save_live_progress(job.id)
+                    self._set_status(
+                        job,
+                        status,
+                        progress if progress is not None else job.progress,
+                        save=save,
+                        cancel_token=token,
+                    )
 
             transcriber = LongformTranscriber(
                 self.model_runner,
@@ -505,45 +664,99 @@ class JobManager:
                 decoding=job.decoding,
                 temperature=job.temperature,
                 status_callback=update,
+                cancel_token=token,
             )
-            job.generated_tokens = result.generated_tokens
-            job.windows_total = result.windows_total
-            job.windows_completed = result.windows_completed
-            job.attempts = result.attempts
-            job.retries = result.retries
-            job.truncated = result.finish_reason == "length"
-            job.speakers_before_reid = getattr(result, "speakers_before_reid", None)
-            job.speakers_after_reid = getattr(result, "speakers_after_reid", None)
-            job.speaker_voiceprints = getattr(result, "speaker_voiceprints", None)
-            job.speaker_voiceprints_skipped = getattr(
-                result, "speaker_voiceprints_skipped", None
-            )
-            self._set_status(job, "postprocessing", 0.88, error=None)
+            self._assert_job_active(job, token)
+            with self._state_lock:
+                self._assert_job_active(job, token)
+                job.generated_tokens = result.generated_tokens
+                job.windows_total = result.windows_total
+                job.windows_completed = result.windows_completed
+                job.attempts = result.attempts
+                job.retries = result.retries
+                job.truncated = result.finish_reason == "length"
+                job.speakers_before_reid = getattr(result, "speakers_before_reid", None)
+                job.speakers_after_reid = getattr(result, "speakers_after_reid", None)
+                job.speaker_voiceprints = getattr(result, "speaker_voiceprints", None)
+                job.speaker_voiceprints_skipped = getattr(
+                    result, "speaker_voiceprints_skipped", None
+                )
+                job.elapsed_sec = result.elapsed_sec
+            self._set_status(job, "postprocessing", 0.88, error=None, cancel_token=token)
+            self._assert_job_active(job, token)
             job.raw_transcript_path.write_text(result.text, encoding="utf-8")
+            self._assert_job_active(job, token)
             segments = subtitle_segments_from_transcript(result.text, postprocess=False)
             segments = segment_subtitles(segments)
-            self._write_subtitle_files(job, segments)
-            job.prompt_len = result.prompt_len
-            job.elapsed_sec = result.elapsed_sec
-            self._set_status(job, "waiting_review", 0.95, error=None)
+            self._write_subtitle_files(job, segments, cancel_token=token)
+            self._assert_job_active(job, token)
+            with self._state_lock:
+                self._assert_job_active(job, token)
+                job.prompt_len = result.prompt_len
+            self._set_status(job, "waiting_review", 0.95, error=None, cancel_token=token)
+        except TaskCancelled:
+            self._finish_cancelled(job, token)
+            self._cleanup_longform_workdirs(job)
             self._progress_save_times.pop(job.id, None)
         except Exception as exc:
-            job.truncated = False
-            self._set_status(job, "failed", 1.0, error=str(exc))
+            if token.is_cancelled():
+                self._finish_cancelled(job, token)
+                self._cleanup_longform_workdirs(job)
+            else:
+                with self._state_lock:
+                    if token.is_cancelled():
+                        self._finish_cancelled(job, token)
+                    elif self._jobs.get(job.id) is job:
+                        job.truncated = False
+                        self._set_status(job, "failed", 1.0, error=str(exc), cancel_token=token)
             self._progress_save_times.pop(job.id, None)
 
     def _render_job(self, job_id: str, style: SubtitleStyle) -> None:
-        job = self.get_job(job_id)
+        with self._state_lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            token = self._cancel_tokens.setdefault(job_id, CancellationToken())
+        partial_path = job.output_path.with_name("output.partial.mp4")
         with self._render_lock:
             try:
-                self._set_status(job, "rendering", 0.97, error=None)
+                self._assert_job_active(job, token)
                 segments = [SubtitleSegment.from_dict(item) for item in self.list_segments(job.id)]
+                self._assert_job_active(job, token)
                 width, height = probe_video_size(job.input_path)
+                self._assert_job_active(job, token)
                 write_text(job.ass_path, export_ass(segments, style=style, video_width=width, video_height=height))
-                burn_ass_subtitles(job.input_path, job.ass_path, job.output_path)
-                self._set_status(job, "done", 1.0, error=None)
+                self._assert_job_active(job, token)
+                partial_path.unlink(missing_ok=True)
+                burn_ass_subtitles(
+                    job.input_path,
+                    job.ass_path,
+                    partial_path,
+                    cancel_token=token,
+                )
+                self._assert_job_active(job, token)
+                with self._state_lock:
+                    self._assert_job_active(job, token)
+                    partial_path.replace(job.output_path)
+                    self._set_status(job, "done", 1.0, error=None, cancel_token=token)
+            except TaskCancelled:
+                self._finish_cancelled(job, token)
             except Exception as exc:
-                self._set_status(job, "waiting_review", 0.95, error=f"Render failed: {exc}")
+                with self._state_lock:
+                    if token.is_cancelled():
+                        self._finish_cancelled(job, token)
+                    elif self._jobs.get(job.id) is job:
+                        self._set_status(
+                            job,
+                            "waiting_review",
+                            0.95,
+                            error=f"Render failed: {exc}",
+                            cancel_token=token,
+                        )
+            finally:
+                partial_path.unlink(missing_ok=True)
+                self._progress_save_times.pop(job.id, None)
+                self._retry_pending_job_cleanups()
 
     def _write_subtitle_files(
         self,
@@ -551,8 +764,13 @@ class JobManager:
         segments: list[SubtitleSegment],
         *,
         style: SubtitleStyle | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> None:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         write_text(job.segments_path, export_json(segments))
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if style is None:
             style = SubtitleStyle.from_dict(job.subtitle_style) if job.subtitle_style else SubtitleStyle(font_size=48)
         write_text(
@@ -560,12 +778,18 @@ class JobManager:
             export_srt(segments, show_speaker=style.show_speaker, speaker_names=style.speaker_names),
             encoding="utf-8-sig",
         )
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         width, height = probe_video_size(job.input_path)
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         write_text(
             job.ass_path,
             export_ass(segments, style=style, video_width=width, video_height=height),
             encoding="utf-8-sig",
         )
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
 
     def _set_status(
         self,
@@ -575,10 +799,38 @@ class JobManager:
         *,
         error: str | None = None,
         save: bool = True,
+        cancel_token: CancellationToken | None = None,
     ) -> None:
-        job.status = status
-        job.progress = max(0.0, min(1.0, progress))
-        self._touch(job, error=error, save=save)
+        with self._state_lock:
+            if status != "cancelled" and cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            if status != "cancelled" and job.status == "cancelled":
+                raise TaskCancelled()
+            current = self._jobs.get(job.id)
+            if current is not job:
+                raise TaskCancelled()
+            job.status = status
+            job.progress = max(0.0, min(1.0, progress))
+            self._touch(job, error=error, save=save)
+
+    def _cancel_token_for(self, job_id: str) -> CancellationToken:
+        with self._state_lock:
+            self.get_job(job_id)
+            return self._cancel_tokens.setdefault(job_id, CancellationToken())
+
+    def _assert_job_active(self, job: JobRecord, token: CancellationToken) -> None:
+        token.raise_if_cancelled()
+        with self._state_lock:
+            token.raise_if_cancelled()
+            if self._jobs.get(job.id) is not job:
+                raise TaskCancelled()
+
+    def _finish_cancelled(self, job: JobRecord, token: CancellationToken) -> None:
+        if not token.is_cancelled():
+            return
+        with self._state_lock:
+            if self._jobs.get(job.id) is job:
+                self._set_status(job, "cancelled", job.progress, error=None)
 
     def _resolve_inference_options(
         self,
@@ -654,13 +906,15 @@ class JobManager:
         }
 
     def _touch(self, job: JobRecord, *, error: str | None = None, save: bool = True) -> None:
-        job.error = error
-        job.updated_at = time.time()
-        if save:
-            self._save_job(job)
+        with self._state_lock:
+            job.error = error
+            job.updated_at = time.time()
+            if save:
+                self._save_job(job)
 
     def _save_job(self, job: JobRecord) -> None:
-        job.job_path.write_text(json.dumps(job.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        with self._state_lock:
+            job.job_path.write_text(json.dumps(job.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _should_save_live_progress(self, job_id: str) -> bool:
         now = time.time()
@@ -671,18 +925,36 @@ class JobManager:
         return True
 
     def _cleanup_longform_workdirs(self, job: JobRecord) -> None:
-        if not job.job_dir:
-            return
-        runs_dir = self.runs_dir.resolve()
-        job_dir = Path(job.job_dir).resolve()
-        try:
-            job_dir.relative_to(runs_dir)
-        except ValueError:
-            return
-        if job_dir == runs_dir:
+        job_dir = self._validated_job_dir(job.job_dir)
+        if job_dir is None:
             return
         for child in job_dir.glob("mtd-longform-*"):
             if child.is_symlink():
                 continue
             if child.is_dir() and child.resolve().parent == job_dir:
                 shutil.rmtree(child, ignore_errors=True)
+
+    def _validated_job_dir(self, raw_path: str) -> Path | None:
+        if not raw_path:
+            return None
+        runs_dir = self.runs_dir.resolve()
+        job_dir = Path(raw_path).resolve()
+        try:
+            job_dir.relative_to(runs_dir)
+        except ValueError:
+            return None
+        if job_dir == runs_dir:
+            return None
+        return job_dir
+
+    def _remove_job_dir(self, job_dir: Path) -> bool:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        return not job_dir.exists()
+
+    def _retry_pending_job_cleanups(self) -> None:
+        with self._state_lock:
+            pending = tuple(self._pending_job_cleanups)
+        for job_dir in pending:
+            if self._remove_job_dir(job_dir):
+                with self._state_lock:
+                    self._pending_job_cleanups.discard(job_dir)

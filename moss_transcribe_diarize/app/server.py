@@ -16,6 +16,7 @@ INDEX_PATH = STATIC_DIR / "index.html"
 ERROR_STATUS_CODES = {
     "job_not_found": 404,
     "job_running": 409,
+    "job_not_running": 409,
     "media_missing": 404,
     "invalid_decoding": 400,
     "invalid_max_length": 400,
@@ -26,6 +27,8 @@ ERROR_STATUS_CODES = {
     "invalid_temperature": 400,
     "ffmpeg_unavailable": 503,
     "subtitles_unavailable": 503,
+    "waveform_unavailable": 422,
+    "no_video_stream": 422,
     "file_not_ready": 404,
 }
 
@@ -124,7 +127,7 @@ def create_app(
 
     @app.get("/api/jobs")
     def list_jobs():
-        return {"jobs": [job.to_dict() for job in manager.list_jobs()]}
+        return {"jobs": manager.list_job_dicts()}
 
     @app.post("/api/jobs")
     async def create_job(
@@ -164,7 +167,7 @@ def create_app(
                         break
                     handle.write(chunk)
             manager.enqueue(job.id)
-            return job.to_dict()
+            return manager.get_job_dict(job.id)
         except Exception as exc:
             manager._set_status(job, "failed", 1.0, error=str(exc))
             raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -172,7 +175,7 @@ def create_app(
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str):
         try:
-            return manager.get_job(job_id).to_dict()
+            return manager.get_job_dict(job_id)
         except JobManagerError as exc:
             return manager_error_response(exc)
 
@@ -181,6 +184,14 @@ def create_app(
         try:
             manager.delete_job(job_id)
             return {"ok": True}
+        except JobManagerError as exc:
+            return manager_error_response(exc)
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        try:
+            manager.cancel_job(job_id)
+            return manager.get_job_dict(job_id)
         except JobManagerError as exc:
             return manager_error_response(exc)
 
@@ -204,7 +215,7 @@ def create_app(
                 speaker_reid=payload.get("speaker_reid"),
                 speaker_reid_threshold=payload.get("speaker_reid_threshold"),
             )
-            return job.to_dict()
+            return manager.get_job_dict(job.id)
         except JobManagerError as exc:
             return manager_error_response(exc)
         except Exception as exc:
@@ -258,7 +269,7 @@ def create_app(
             except Exception:
                 payload = {}
             job = manager.render(job_id, payload.get("style") if isinstance(payload, dict) else None)
-            return job.to_dict()
+            return manager.get_job_dict(job.id)
         except JobManagerError as exc:
             return manager_error_response(exc)
         except Exception as exc:
@@ -272,7 +283,28 @@ def create_app(
             return manager_error_response(exc)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return FileResponse(path, filename=path.name)
+        return FileResponse(path, filename=manager.download_filename(job_id, kind))
+
+    @app.get("/api/jobs/{job_id}/waveform")
+    def waveform(job_id: str):
+        try:
+            return manager.waveform(job_id)
+        except JobManagerError as exc:
+            return manager_error_response(exc)
+
+    @app.get("/api/jobs/{job_id}/output")
+    def output(job_id: str):
+        try:
+            path = manager.download_path(job_id, "mp4")
+        except JobManagerError as exc:
+            return manager_error_response(exc)
+        return FileResponse(
+            path,
+            media_type="video/mp4",
+            filename=path.name,
+            content_disposition_type="inline",
+            headers={"Cache-Control": "no-store"},
+        )
 
     return app
 

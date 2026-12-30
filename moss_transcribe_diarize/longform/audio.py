@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from moss_transcribe_diarize.cancellation import CancellationToken, TaskCancelled
 
 
 SAMPLING_RATE = 16_000
@@ -44,10 +45,18 @@ def _write_resampled(writer: wave.Wave_write, frames, total: int) -> int:
     return total
 
 
-def _decode_with_av(source: Path, destination: Path, sampling_rate: int) -> int:
+def _decode_with_av(
+    source: Path,
+    destination: Path,
+    sampling_rate: int,
+    *,
+    cancel_token: CancellationToken | None = None,
+) -> int:
     import av
 
     total = 0
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     with av.open(str(source)) as container:
         stream = next((stream for stream in container.streams if stream.type == "audio"), None)
         if stream is None:
@@ -60,19 +69,31 @@ def _decode_with_av(source: Path, destination: Path, sampling_rate: int) -> int:
             writer.setsampwidth(2)
             writer.setframerate(sampling_rate)
             for frame in container.decode(stream):
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
                 total = _write_resampled(writer, resampler.resample(frame), total)
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             total = _write_resampled(writer, resampler.resample(None), total)
     if total == 0:
         raise AudioSpoolError(f"No decodable audio samples found in {str(source)!r}.")
     return total
 
 
-def _decode_with_ffmpeg(source: Path, destination: Path, sampling_rate: int) -> int:
+def _decode_with_ffmpeg(
+    source: Path,
+    destination: Path,
+    sampling_rate: int,
+    *,
+    cancel_token: CancellationToken | None = None,
+) -> int:
     executable = shutil.which("ffmpeg")
     if not executable:
         raise AudioSpoolError("ffmpeg is not available for the audio decode fallback.")
 
     total = 0
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     with tempfile.TemporaryFile() as error_file:
         process = subprocess.Popen(
             [
@@ -99,18 +120,32 @@ def _decode_with_ffmpeg(source: Path, destination: Path, sampling_rate: int) -> 
             writer.setnchannels(1)
             writer.setsampwidth(2)
             writer.setframerate(sampling_rate)
-            while True:
-                block = process.stdout.read(1024 * 1024)
-                if not block:
-                    break
-                block = pending + block
-                usable = len(block) - (len(block) % 2)
-                pending = block[usable:]
-                block = block[:usable]
-                if block:
-                    writer.writeframesraw(block)
-                    total += len(block) // 2
-            process.stdout.close()
+            try:
+                while True:
+                    if cancel_token is not None:
+                        cancel_token.raise_if_cancelled()
+                    block = process.stdout.read(256 * 1024)
+                    if not block:
+                        break
+                    if cancel_token is not None:
+                        cancel_token.raise_if_cancelled()
+                    block = pending + block
+                    usable = len(block) - (len(block) % 2)
+                    pending = block[usable:]
+                    block = block[:usable]
+                    if block:
+                        writer.writeframesraw(block)
+                        total += len(block) // 2
+            except TaskCancelled:
+                process.terminate()
+                try:
+                    process.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                raise
+            finally:
+                process.stdout.close()
         returncode = process.wait()
         error_file.seek(0)
         detail = error_file.read().decode("utf-8", errors="replace").strip()
@@ -126,6 +161,7 @@ def decode_audio_to_wav(
     destination: str | Path,
     *,
     sampling_rate: int = SAMPLING_RATE,
+    cancel_token: CancellationToken | None = None,
 ) -> AudioSpool:
     """Decode one media file incrementally into a canonical mono WAV on disk.
 
@@ -140,14 +176,30 @@ def decode_audio_to_wav(
     temporary = destination.with_name(destination.name + ".partial")
     temporary.unlink(missing_ok=True)
     try:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         try:
-            frames = _decode_with_av(source, temporary, sampling_rate)
+            frames = _decode_with_av(
+                source,
+                temporary,
+                sampling_rate,
+                cancel_token=cancel_token,
+            )
+        except TaskCancelled:
+            raise
         except Exception as first_error:
             # Some containers use a codec PyAV cannot decode. FFmpeg writes the
             # same canonical samples through a pipe, still in bounded blocks.
             temporary.unlink(missing_ok=True)
             try:
-                frames = _decode_with_ffmpeg(source, temporary, sampling_rate)
+                frames = _decode_with_ffmpeg(
+                    source,
+                    temporary,
+                    sampling_rate,
+                    cancel_token=cancel_token,
+                )
+            except TaskCancelled:
+                raise
             except Exception:
                 raise AudioSpoolError(f"Unable to decode audio from {str(source)!r}: {first_error}") from first_error
         temporary.replace(destination)

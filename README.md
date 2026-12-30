@@ -439,6 +439,8 @@ mtd-subtitle-web \
 ```
 
 Open `http://127.0.0.1:7860`, upload an audio/video file, review the parsed subtitle segments, then download JSON/SRT/ASS or burn an MP4 if `ffmpeg` and `ffprobe` are available on `PATH`.
+Downloaded files keep the uploaded media's base name: for example, `talk.mp4` produces `talk.srt`, `talk.ass`, and `talk.json`.
+The workbench shows a horizontal audio waveform aligned with subtitle ranges: click to seek, and hover to see the timestamp and matching sentence.
 The web interface supports Simplified Chinese and English. It follows the browser language on first use, and the language selector in the header applies changes immediately and remembers your choice.
 
 Recognised segments are automatically broken into natural, single-line subtitle cues before JSON/SRT/ASS are written: every cue is at most 30 characters, breaks prefer sentence/clause punctuation and word boundaries, and numbers, URLs and emoji are not split when they fit on one line. The original start/end span, speaker, text content and raw transcript file are preserved. Use `--max-chars` with `mtd-subtitle` to change the limit (default: 30).

@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from moss_transcribe_diarize.cancellation import CancellationToken, TaskCancelled
+
 
 @dataclass(slots=True)
 class FFmpegAvailability:
@@ -43,6 +45,25 @@ def probe_media(path: str | Path) -> dict[str, Any]:
     return json.loads(completed.stdout or "{}")
 
 
+def has_video_stream(path: str | Path) -> bool | None:
+    """Return whether media has a renderable video stream when it can be probed."""
+    try:
+        media = probe_media(path)
+    except Exception:
+        return None
+    streams = media.get("streams")
+    if not isinstance(streams, list):
+        return None
+    for stream in streams:
+        if not isinstance(stream, dict) or stream.get("codec_type") != "video":
+            continue
+        disposition = stream.get("disposition") or {}
+        if isinstance(disposition, dict) and disposition.get("attached_pic"):
+            continue
+        return True
+    return False
+
+
 def probe_video_size(path: str | Path, *, default: tuple[int, int] = (1920, 1080)) -> tuple[int, int]:
     try:
         media = probe_media(path)
@@ -62,7 +83,10 @@ def burn_ass_subtitles(
     output_path: str | Path,
     *,
     overwrite: bool = True,
+    cancel_token: CancellationToken | None = None,
 ) -> Path:
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     tools = detect_ffmpeg()
     if not tools.available:
         raise RuntimeError("ffmpeg and ffprobe are required for video rendering.")
@@ -90,5 +114,37 @@ def burn_ass_subtitles(
         "+faststart",
         str(output_path),
     ]
-    subprocess.run(command, cwd=str(ass_path.parent), check=True, capture_output=True, text=True)
+    process = subprocess.Popen(
+        command,
+        cwd=str(ass_path.parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel_token is not None and cancel_token.is_cancelled():
+                    process.terminate()
+                    try:
+                        stdout, stderr = process.communicate(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        stdout, stderr = process.communicate()
+                    raise TaskCancelled()
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        if process.returncode:
+            raise subprocess.CalledProcessError(
+                process.returncode,
+                command,
+                output=stdout,
+                stderr=stderr,
+            )
+    except TaskCancelled:
+        output_path.unlink(missing_ok=True)
+        raise
     return output_path

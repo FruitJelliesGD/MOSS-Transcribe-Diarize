@@ -10,6 +10,13 @@
 <body>
   <header>
     <h1 data-i18n="app.title">MOSS 字幕工作台</h1>
+    <div
+      id="modelSummary"
+      class="model-summary"
+      role="status"
+      data-i18n="model.loading"
+      data-i18n-aria-label="model.runtimeLabel"
+    >模型信息加载中</div>
     <div class="header-actions">
       <span id="runtime" class="pill" data-i18n="runtime.checking">检测中</span>
       <select
@@ -37,6 +44,45 @@
         </div>
         <button id="newTask" class="primary sidebar-primary" data-i18n="actions.importMedia">导入媒体</button>
       </div>
+      <div
+        class="task-controls is-hidden"
+        role="search"
+        data-i18n-aria-label="jobs.searchLabel"
+        aria-label="搜索和筛选任务"
+      >
+        <input
+          id="jobSearch"
+          type="search"
+          autocomplete="off"
+          placeholder="搜索媒体名或任务 ID"
+          data-i18n-placeholder="jobs.searchPlaceholder"
+          data-i18n-aria-label="jobs.searchLabel"
+          aria-label="搜索媒体名或任务 ID"
+        />
+        <div class="task-filter-row">
+          <select
+            id="jobStatusFilter"
+            data-i18n-aria-label="jobs.statusFilterLabel"
+            aria-label="按状态筛选"
+          >
+            <option value="all" data-i18n="jobs.filter.all">全部状态</option>
+            <option value="running" data-i18n="jobs.filter.running">运行中</option>
+            <option value="waiting_review" data-i18n="status.waiting_review">待校对</option>
+            <option value="done" data-i18n="status.done">已完成</option>
+            <option value="failed" data-i18n="status.failed">失败</option>
+            <option value="cancelled" data-i18n="status.cancelled">已取消</option>
+          </select>
+          <select
+            id="jobSort"
+            data-i18n-aria-label="jobs.sortLabel"
+            aria-label="任务排序"
+          >
+            <option value="updated_desc" data-i18n="jobs.sort.updatedDesc">最近更新</option>
+            <option value="created_desc" data-i18n="jobs.sort.createdDesc">最近创建</option>
+            <option value="name_asc" data-i18n="jobs.sort.nameAsc">名称 A–Z</option>
+          </select>
+        </div>
+      </div>
       <div class="sidebar-toggle-zone">
         <button id="sidebarToggle" class="sidebar-toggle" type="button" aria-label="收起任务栏" title="收起任务栏"></button>
       </div>
@@ -47,7 +93,14 @@
         <div class="import-panel">
           <h2 id="importTitle" class="view-title" data-i18n="actions.importMedia">导入媒体</h2>
           <label for="file" data-i18n="fields.mediaFile">媒体文件</label>
-          <input id="file" type="file" accept="audio/*,video/*,.mp4,.mov,.mkv,.wav,.mp3,.m4a" />
+          <div id="dropZone" class="drop-zone">
+            <div class="drop-zone-copy">
+              <strong data-i18n="fields.dropPrompt">拖拽媒体文件到此处，或选择文件</strong>
+              <span id="dropHint" data-i18n="fields.dropHint">支持 MP4、MOV、MKV、WAV、MP3、M4A</span>
+            </div>
+            <input id="file" type="file" accept="audio/*,video/*,.mp4,.mov,.mkv,.wav,.mp3,.m4a" aria-describedby="dropHint selectedFileInfo" />
+          </div>
+          <div id="selectedFileInfo" class="file-info" data-i18n="fields.noFile" aria-live="polite">尚未选择文件</div>
           <div id="rerunSource" class="meta" style="margin-top:8px"></div>
           <details class="advanced">
             <summary>
@@ -82,14 +135,17 @@
               <div class="row" style="margin-top:10px">
                 <div>
                   <label for="decoding" data-i18n="inference.decoding">解码</label>
-                  <select id="decoding"><option value="greedy">greedy</option><option value="sample">sample</option></select>
+                  <select id="decoding">
+                    <option value="greedy" data-i18n="decoding.greedy">贪心解码</option>
+                    <option value="sample" data-i18n="decoding.sample">采样解码</option>
+                  </select>
                 </div>
                 <div>
                   <label for="temperature" data-i18n="inference.temperature">温度</label>
                   <input id="temperature" type="number" min="0.01" step="0.05" value="1.0" />
                 </div>
               </div>
-              <div id="modelinfo" class="meta" style="margin-top:8px"></div>
+              <div id="modelinfo" class="meta" style="margin-top:8px" data-i18n="model.loading">模型信息加载中</div>
             </div>
           </details>
           <button id="upload" class="primary" data-i18n="actions.startTranscription">开始转写</button>
@@ -101,10 +157,13 @@
           <h2 id="processTitle" class="view-title" data-i18n="processing.transcribing">转写中</h2>
           <div id="processName"></div>
           <div id="processMeta" class="meta" style="margin-top:8px"></div>
-          <div class="progress"><div id="processBar" class="bar"></div></div>
+          <div id="processProgress" class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="processBar" class="bar"></div></div>
           <div id="processError" class="error"></div>
           <div class="actions" style="margin-top:14px">
+            <button id="cancelJob" class="ghost" data-i18n="actions.cancelJob" hidden>取消任务</button>
+            <button id="cancelUpload" class="ghost is-hidden" type="button" data-i18n="actions.cancelUpload">取消上传</button>
             <button id="deleteCurrent" data-i18n="actions.deleteJob">删除任务</button>
+            <button id="rerunFromProcessing" class="ghost" data-i18n="actions.rerun" hidden>重新转写</button>
             <button id="openNew" data-i18n="actions.newJob">新建任务</button>
           </div>
         </div>
@@ -112,24 +171,170 @@
       <section id="workbench" class="view workbench is-hidden">
         <div class="editor-grid">
           <div class="preview-column">
-            <div class="video-shell">
-              <div id="videoStage" class="video-stage">
-                <video id="preview" controls></video>
-                <div id="subtitleOverlay" class="subtitle-overlay"></div>
+            <div class="preview-frame">
+              <div id="previewToolbar" class="preview-toolbar is-hidden">
+                <span class="meta" data-i18n="preview.label">预览</span>
+                <button
+                  id="previewModeToggle"
+                  class="small ghost"
+                  type="button"
+                  data-i18n="actions.showOutput"
+                >查看成片</button>
+              </div>
+              <div class="video-shell">
+                <div id="videoStage" class="video-stage">
+                  <video id="preview" playsinline></video>
+                  <div id="subtitleOverlay" class="subtitle-overlay"></div>
+                </div>
+              </div>
+              <div class="preview-controls" role="group" data-i18n-aria-label="preview.controls">
+                <button id="togglePlayback" class="icon-button" type="button" aria-label="播放" title="播放">
+                  <svg class="icon icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                  <svg class="icon icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>
+                </button>
+                <button id="toggleMute" class="icon-button" type="button" aria-label="静音" title="静音">
+                  <svg class="icon icon-sound" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                  <svg class="icon icon-muted" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9l5 6M21 9l-5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </button>
+                <input
+                  id="volumeRange"
+                  class="volume-range"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value="1"
+                  data-i18n-aria-label="preview.volume"
+                  aria-label="音量"
+                />
+                <span id="previewTime" class="meta preview-time">0:00 / 0:00</span>
+                <label class="preview-rate">
+                  <select id="playbackRate" data-i18n-aria-label="preview.speed" aria-label="播放速度">
+                    <option value="0.75">0.75×</option>
+                    <option value="1" selected>1×</option>
+                    <option value="1.25">1.25×</option>
+                    <option value="1.5">1.5×</option>
+                    <option value="2">2×</option>
+                  </select>
+                </label>
+                <button id="toggleFullscreen" class="icon-button" type="button" aria-label="全屏" title="全屏">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H6v4H4zM14 4h6v6h-2V6h-4zM4 14h2v4h4v2H4zM18 14h2v6h-6v-2h4z"/></svg>
+                </button>
+              </div>
+              <div id="previewError" class="error preview-error is-hidden" role="alert"></div>
+            </div>
+            <div id="waveformPanel" class="waveform-panel">
+              <div class="waveform-head">
+                <span class="meta waveform-title" data-i18n="waveform.title">音频波形</span>
+                <span id="waveformTooltip" class="waveform-tooltip is-hidden" role="tooltip"></span>
+                <span id="waveformStatus" class="meta waveform-status" aria-live="polite"></span>
+                <span id="waveformZoom" class="meta waveform-zoom"></span>
+                <span class="meta waveform-hint" data-i18n="waveform.hintShort">左键拖选字幕行 · 滚轮缩放 · 点击跳转</span>
+              </div>
+              <div
+                id="waveformWrap"
+                class="waveform-wrap"
+              >
+                <canvas
+                  id="waveformCanvas"
+                  role="img"
+                  tabindex="0"
+                  aria-keyshortcuts="Space"
+                  data-i18n-aria-label="waveform.aria"
+                  aria-label="音频波形与字幕时间位置"
+                ></canvas>
               </div>
             </div>
-            <div class="table-wrap">
-              <table class="subtitle-table">
-                <thead>
-                  <tr>
-                    <th class="time" data-i18n="segments.start">开始</th>
-                    <th class="time" data-i18n="segments.end">结束</th>
-                    <th class="speaker" data-i18n="segments.speaker">说话人</th>
-                    <th data-i18n="segments.subtitle">字幕</th>
-                  </tr>
-                </thead>
-                <tbody id="segments"></tbody>
-              </table>
+            <div class="subtitle-editor">
+              <div
+                id="subtitleEditorToolbar"
+                class="editor-toolbar"
+                role="toolbar"
+                data-i18n-aria-label="editor.toolbar"
+              >
+                <div class="toolbar-group">
+                  <button
+                    id="undoSubtitle"
+                    class="small ghost"
+                    type="button"
+                    data-i18n="editor.undo"
+                    data-i18n-title="editor.undoShortcut"
+                  >撤销</button>
+                  <button
+                    id="redoSubtitle"
+                    class="small ghost"
+                    type="button"
+                    data-i18n="editor.redo"
+                    data-i18n-title="editor.redoShortcut"
+                  >重做</button>
+                </div>
+                <div class="toolbar-group">
+                  <button id="addSegment" class="small ghost" type="button" data-i18n="editor.addRow">添加行</button>
+                  <button id="deleteSegment" class="small ghost" type="button" data-i18n="editor.deleteRow">删除行</button>
+                  <button id="splitSegment" class="small ghost" type="button" data-i18n="editor.splitAtPlayback">在播放处拆分</button>
+                  <button id="mergeSegment" class="small ghost" type="button" data-i18n="editor.mergeNext">与下一行合并</button>
+                </div>
+                <details class="toolbar-more">
+                  <summary data-i18n="editor.moreActions">更多</summary>
+                  <div class="toolbar-more-panel">
+                    <button id="startAtPlayback" class="small ghost" type="button" data-i18n="editor.startAtPlayback">开始设为播放时间</button>
+                    <button id="endAtPlayback" class="small ghost" type="button" data-i18n="editor.endAtPlayback">结束设为播放时间</button>
+                  </div>
+                </details>
+                <button id="toggleFindRow" class="small ghost" type="button" data-i18n="editor.findToggle">查找替换</button>
+                <label class="inline-toggle" title="" data-i18n-title="editor.followPlaybackHint">
+                  <input id="followPlayback" type="checkbox" checked />
+                  <span data-i18n="editor.followPlayback">跟随播放</span>
+                </label>
+              </div>
+              <div
+                class="editor-find-row"
+                role="search"
+                data-i18n-aria-label="editor.findToolbar"
+                hidden
+              >
+                <input
+                  id="subtitleFind"
+                  class="find-input"
+                  type="search"
+                  autocomplete="off"
+                  data-i18n-placeholder="editor.findPlaceholder"
+                  data-i18n-aria-label="editor.findLabel"
+                />
+                <button id="findPrevious" class="small ghost" type="button" data-i18n="editor.findPrevious">上一个</button>
+                <button id="findNext" class="small ghost" type="button" data-i18n="editor.findNext">下一个</button>
+                <input
+                  id="subtitleReplace"
+                  class="replace-input"
+                  type="text"
+                  autocomplete="off"
+                  data-i18n-placeholder="editor.replacePlaceholder"
+                  data-i18n-aria-label="editor.replaceLabel"
+                />
+                <button id="replaceOne" class="small ghost" type="button" data-i18n="editor.replaceCurrent">替换</button>
+                <button id="replaceAll" class="small ghost" type="button" data-i18n="editor.replaceAll">全部替换</button>
+                <span id="editorStatus" class="editor-status" role="status" aria-live="polite"></span>
+              </div>
+              <div
+                id="editorValidation"
+                class="editor-validation"
+                role="status"
+                aria-live="polite"
+                hidden
+              ></div>
+              <div class="table-wrap">
+                <table class="subtitle-table">
+                  <thead>
+                    <tr>
+                      <th class="time" data-i18n="segments.start">开始</th>
+                      <th class="time" data-i18n="segments.end">结束</th>
+                      <th class="speaker" data-i18n="segments.speaker">说话人</th>
+                      <th data-i18n="segments.subtitle">字幕</th>
+                    </tr>
+                  </thead>
+                  <tbody id="segments"></tbody>
+                </table>
+              </div>
             </div>
           </div>
           <div class="inspector">
@@ -139,10 +344,15 @@
                 <span id="taskStatus" class="pill" data-i18n="status.waiting_review">待校对</span>
               </div>
               <div id="selectedName" class="task-title"></div>
-              <div id="taskUsage" class="meta task-meta"></div>
-              <div id="taskParams" class="meta task-meta"></div>
+              <details class="task-details">
+                <summary data-i18n="jobs.details">任务详情</summary>
+                <div id="taskUsage" class="meta task-meta"></div>
+                <div id="taskParams" class="meta task-meta"></div>
+              </details>
               <div id="taskNotice" class="task-notice is-hidden"></div>
               <button id="render" class="warn primary-action" data-i18n="actions.burnVideo">烧录视频</button>
+              <button id="cancelRender" class="ghost" data-i18n="actions.cancelBurn" hidden>取消烧录</button>
+              <div id="audioOnlyNotice" class="task-notice audio-only-note is-hidden"></div>
               <div class="secondary-actions">
                 <div>
                   <button id="save" class="primary is-hidden" data-i18n="actions.saveChanges">保存修改</button>
@@ -154,8 +364,28 @@
             <div class="group">
               <label data-i18n="speaker.names">说话人名称</label>
               <div id="speakerMap" class="speaker-map"></div>
+              <details class="speaker-batch">
+                <summary data-i18n="editor.batchSpeakerTitle">批量替换说话人</summary>
+                <div class="speaker-batch-fields">
+                  <select id="batchSpeakerTarget" data-i18n-aria-label="editor.batchSpeakerSource"></select>
+                  <input
+                    id="batchSpeakerReplacement"
+                    type="text"
+                    autocomplete="off"
+                    data-i18n-placeholder="editor.batchSpeakerPlaceholder"
+                    data-i18n-aria-label="editor.batchSpeakerReplacement"
+                  />
+                </div>
+                <button id="batchSpeakerApply" class="small ghost" type="button" data-i18n="editor.batchSpeakerApply">替换全部字幕行</button>
+              </details>
             </div>
             <div class="group">
+              <label data-i18n="outputs.title">输出</label>
+              <div class="downloads" id="downloads"></div>
+            </div>
+            <details class="group inspector-section">
+              <summary data-i18n="style.title">字幕样式</summary>
+              <div class="inspector-section-body">
               <div class="row">
                 <div>
                   <label for="fontSize" data-i18n="style.fontSize">字号</label>
@@ -176,11 +406,8 @@
                   <select id="speakerColors"><option value="true" data-i18n="options.bySpeaker">按说话人</option><option value="false" data-i18n="options.uniform">统一</option></select>
                 </div>
               </div>
-            </div>
-            <div class="group">
-              <label data-i18n="outputs.title">输出</label>
-              <div class="downloads" id="downloads"></div>
-            </div>
+              </div>
+            </details>
           </div>
         </div>
       </section>
