@@ -51,7 +51,7 @@ def create_app(
     vllm_timeout: float = 600.0,
     window_seconds: float = 180.0,
     overlap_seconds: float = 30.0,
-    speaker_reid: bool = True,
+    speaker_reid: bool = False,
     speaker_reid_threshold: float | None = None,
 ):
     try:

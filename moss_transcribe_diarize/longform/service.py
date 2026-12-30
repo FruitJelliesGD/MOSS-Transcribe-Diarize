@@ -45,7 +45,9 @@ class LongformOptions:
     window_seconds: float = 180.0
     overlap_seconds: float = 30.0
     max_new_tokens: int = 4096
-    speaker_reid: bool = True
+    # Cross-window speaker re-identification is opt-in; the default path keeps
+    # the overlap-only speaker alignment and does no voiceprint analysis.
+    speaker_reid: bool = False
     speaker_reid_threshold: float | None = None
 
     def __post_init__(self) -> None:

@@ -324,6 +324,7 @@ class LongformSpeakerReidTest(unittest.TestCase):
                 options=LongformOptions(
                     window_seconds=3.0,
                     overlap_seconds=0.5,
+                    speaker_reid=True,
                     speaker_reid_threshold=0.9,
                 ),
                 workspace=tmp,
@@ -353,16 +354,16 @@ class LongformSpeakerReidTest(unittest.TestCase):
             self.assertEqual(speakers[self.TEXTS[0]], speakers[self.TEXTS[2]])
             self.assertNotEqual(speakers[self.TEXTS[0]], speakers[self.TEXTS[1]])
 
-    def test_disabling_reid_keeps_window_identities(self):
+    def test_reid_is_disabled_by_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             media = self.make_media(tmp)
             runner = ScriptedWindowRunner(self.TEXTS)
+            self.assertFalse(LongformOptions().speaker_reid)
             service = LongformTranscriber(
                 runner,
                 options=LongformOptions(
                     window_seconds=3.0,
                     overlap_seconds=0.5,
-                    speaker_reid=False,
                 ),
                 workspace=tmp,
                 speaker_embedder=ToneEmbedder(),
@@ -384,7 +385,11 @@ class LongformSpeakerReidTest(unittest.TestCase):
             runner = ScriptedWindowRunner(self.TEXTS)
             service = LongformTranscriber(
                 runner,
-                options=LongformOptions(window_seconds=3.0, overlap_seconds=0.5),
+                options=LongformOptions(
+                    window_seconds=3.0,
+                    overlap_seconds=0.5,
+                    speaker_reid=True,
+                ),
                 workspace=tmp,
                 speaker_embedder=BrokenEmbedder(),
             )
@@ -417,7 +422,6 @@ class JobSpeakerReidOptionTest(unittest.TestCase):
                 prompt="prompt",
                 max_length=131072,
                 max_new_tokens=16,
-                speaker_reid=False,
                 speaker_reid_threshold=0.6,
             )
             job, _ = manager.create_job_for_upload("sample.wav")
@@ -439,6 +443,12 @@ class JobSpeakerReidOptionTest(unittest.TestCase):
                     "other.wav", speaker_reid_threshold=1.0
                 )
             self.assertEqual(raised.exception.code, "invalid_speaker_reid_threshold")
+
+            enabled, _ = manager.create_job_for_upload(
+                "enabled.wav", speaker_reid=True
+            )
+            self.assertTrue(enabled.speaker_reid)
+            self.assertTrue(enabled.to_dict()["inference"]["speaker_reid"])
 
 
 if __name__ == "__main__":

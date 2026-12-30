@@ -145,6 +145,13 @@
                   <input id="temperature" type="number" min="0.01" step="0.05" value="1.0" />
                 </div>
               </div>
+              <div style="margin-top:10px">
+                <label class="inline-toggle" for="speakerReid">
+                  <input id="speakerReid" type="checkbox" />
+                  <span data-i18n="inference.speakerReid">跨窗口说话人重识别</span>
+                </label>
+                <div class="meta" data-i18n="inference.speakerReidHint">默认关闭。开启后用声纹归并跨窗口的重复说话人。</div>
+              </div>
               <div id="modelinfo" class="meta" style="margin-top:8px" data-i18n="model.loading">模型信息加载中</div>
             </div>
           </details>

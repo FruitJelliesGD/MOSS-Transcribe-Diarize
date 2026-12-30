@@ -95,7 +95,7 @@ class JobRecord:
     attempts: int | None = None
     retries: int | None = None
     truncated: bool = False
-    speaker_reid: bool = True
+    speaker_reid: bool = False
     speaker_reid_threshold: float | None = None
     speakers_before_reid: int | None = None
     speakers_after_reid: int | None = None
@@ -222,7 +222,7 @@ class JobRecord:
             attempts=data.get("attempts"),
             retries=data.get("retries"),
             truncated=bool(data.get("truncated", False)),
-            speaker_reid=True if speaker_reid is None else bool(speaker_reid),
+            speaker_reid=False if speaker_reid is None else bool(speaker_reid),
             speaker_reid_threshold=(
                 None
                 if speaker_reid_threshold is None
@@ -248,7 +248,7 @@ class JobManager:
         temperature: float | None = None,
         window_seconds: float = 180.0,
         overlap_seconds: float = 30.0,
-        speaker_reid: bool = True,
+        speaker_reid: bool = False,
         speaker_reid_threshold: float | None = None,
     ):
         self.runs_dir = Path(runs_dir)

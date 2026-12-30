@@ -25,6 +25,7 @@ const maxNewTokensInput = document.querySelector('#maxNewTokens');
 const maxLenInput = document.querySelector('#maxLen');
 const windowSecondsInput = document.querySelector('#windowSeconds');
 const overlapSecondsInput = document.querySelector('#overlapSeconds');
+const speakerReidInput = document.querySelector('#speakerReid');
 const decodingSelect = document.querySelector('#decoding');
 const temperatureInput = document.querySelector('#temperature');
 const uploadBtn = document.querySelector('#upload');
@@ -114,6 +115,7 @@ const localeSelect = document.querySelector('#localeSelect');
 let jobs = [];
 let currentJob = null;
 let rerunDraftJob = null;
+let runtimeInference = {};
 let pollTimer = null;
 let refreshJobsSequence = 0;
 let ffmpegAvailable = false;
@@ -237,11 +239,13 @@ function renderImportError() {
 }
 
 function applyInferenceDefaults(defaults) {
+  runtimeInference = { ...defaults };
   if (!promptInput.value && defaults.prompt) promptInput.value = defaults.prompt;
   if (defaults.max_new_tokens) maxNewTokensInput.value = defaults.max_new_tokens;
   if (defaults.max_length) maxLenInput.value = defaults.max_length;
   if (defaults.window_seconds) windowSecondsInput.value = defaults.window_seconds;
   if (defaults.overlap_seconds != null) overlapSecondsInput.value = defaults.overlap_seconds;
+  if (defaults.speaker_reid != null) speakerReidInput.checked = Boolean(defaults.speaker_reid);
   if (defaults.decoding) decodingSelect.value = defaults.decoding;
   if (defaults.temperature) temperatureInput.value = defaults.temperature;
   updateDecodingControls();
@@ -1279,6 +1283,7 @@ function openImportViewFromUser() {
 
 function resetImportMode() {
   rerunDraftJob = null;
+  speakerReidInput.checked = Boolean(runtimeInference.speaker_reid);
   importTitleEl.textContent = t('actions.importMedia');
   rerunSourceEl.textContent = '';
   fileInput.disabled = false;
@@ -1657,6 +1662,7 @@ function showRerunDraft(job) {
   maxLenInput.value = inference.max_length || '';
   windowSecondsInput.value = inference.window_seconds || 180;
   overlapSecondsInput.value = inference.overlap_seconds != null ? inference.overlap_seconds : 30;
+  speakerReidInput.checked = Boolean(inference.speaker_reid);
   decodingSelect.value = inference.decoding || 'greedy';
   temperatureInput.value = inference.temperature == null ? '1.0' : inference.temperature;
   updateDecodingControls();
@@ -1823,6 +1829,7 @@ function collectUploadForm(file) {
   if (maxLenInput.value) form.append('max_len', maxLenInput.value);
   if (windowSecondsInput.value) form.append('window_seconds', windowSecondsInput.value);
   if (overlapSecondsInput.value) form.append('overlap_seconds', overlapSecondsInput.value);
+  form.append('speaker_reid', speakerReidInput.checked ? 'true' : 'false');
   form.append('decoding', decodingSelect.value);
   if (temperatureInput.value) form.append('temperature', temperatureInput.value);
   return form;
@@ -1884,6 +1891,7 @@ async function startRerunDraft() {
     max_len: Number(maxLenInput.value || 0),
     window_seconds: Number(windowSecondsInput.value || 180),
     overlap_seconds: overlapSecondsInput.value === '' ? 30 : Number(overlapSecondsInput.value),
+    speaker_reid: speakerReidInput.checked,
     decoding: decodingSelect.value,
   };
   if (temperatureInput.value) payload.temperature = Number(temperatureInput.value);
@@ -3913,6 +3921,7 @@ function inferenceSummary(job) {
   if (inference.temperature != null) {
     parts.push(t('jobs.inference.temperature', { value: inference.temperature }));
   }
+  if (inference.speaker_reid) parts.push(t('jobs.inference.speakerReid'));
   return parts.join(' · ');
 }
 
