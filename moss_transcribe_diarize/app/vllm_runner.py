@@ -87,6 +87,7 @@ class VllmRunner:
         usage = response.get("usage") or {}
         generated_tokens = int(usage.get("completion_tokens") or 0)
         prompt_len = int(usage.get("prompt_tokens") or 0)
+        finish_reason = _response_finish_reason(response, generated_tokens, max_new_tokens)
         if status_callback is not None:
             status_callback("transcribing", 0.85, generated_tokens)
         return TranscriptionResult(
@@ -98,6 +99,7 @@ class VllmRunner:
             audio=str(Path(audio_path).expanduser()),
             decoding=decoding,
             temperature=temperature if decoding == "sample" else None,
+            finish_reason=finish_reason,
         )
 
     def _build_fields(
@@ -222,6 +224,27 @@ def _extract_transcription_text(response: dict[str, Any]) -> str:
     return ""
 
 
+def _response_finish_reason(
+    response: dict[str, Any], generated_tokens: int, max_new_tokens: int | None
+) -> str:
+    """Read an explicit provider reason; never guess that unknown means stop."""
+
+    candidates: list[Any] = [response.get("finish_reason")]
+    choices = response.get("choices")
+    if isinstance(choices, list):
+        candidates.extend(
+            choice.get("finish_reason")
+            for choice in choices
+            if isinstance(choice, dict)
+        )
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    if max_new_tokens and generated_tokens >= max_new_tokens:
+        return "length"
+    return "unknown"
+
+
 def _consume_sse_transcription(
     response: Any,
     *,
@@ -230,6 +253,7 @@ def _consume_sse_transcription(
 ) -> dict[str, Any]:
     parts: list[str] = []
     usage: dict[str, int] = {}
+    finish_reason: str | None = None
 
     for raw_line in response:
         line = raw_line.decode("utf-8", errors="replace").strip()
@@ -261,8 +285,11 @@ def _consume_sse_transcription(
             delta = choice.get("delta") or {}
             if not isinstance(delta, dict):
                 continue
+            reason = choice.get("finish_reason")
+            if isinstance(reason, str) and reason:
+                finish_reason = reason
             content = delta.get("content")
             if isinstance(content, str) and content:
                 parts.append(content)
 
-    return {"text": "".join(parts), "usage": usage}
+    return {"text": "".join(parts), "usage": usage, "finish_reason": finish_reason}

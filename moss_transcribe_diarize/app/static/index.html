@@ -62,11 +62,21 @@
               <div class="row" style="margin-top:10px">
                 <div>
                   <label for="maxNewTokens" data-i18n="inference.outputTokens">输出 tokens</label>
-                  <input id="maxNewTokens" type="number" min="1" step="1" value="2048" />
+                  <input id="maxNewTokens" type="number" min="1" step="1" value="4096" />
                 </div>
                 <div>
                   <label for="maxLen" data-i18n="inference.maxContext">上下文上限</label>
                   <input id="maxLen" type="number" min="1" step="1" value="131072" />
+                </div>
+              </div>
+              <div class="row" style="margin-top:10px">
+                <div>
+                  <label for="windowSeconds" data-i18n="inference.windowSeconds">单窗口秒数</label>
+                  <input id="windowSeconds" type="number" min="1" step="1" value="180" />
+                </div>
+                <div>
+                  <label for="overlapSeconds" data-i18n="inference.overlapSeconds">窗口重叠秒数</label>
+                  <input id="overlapSeconds" type="number" min="0" step="1" value="30" />
                 </div>
               </div>
               <div class="row" style="margin-top:10px">

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 import threading
 import tempfile
 import time
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +15,16 @@ from moss_transcribe_diarize.app.model_runner import TranscriptionResult
 
 
 FASTAPI_AVAILABLE = importlib.util.find_spec("fastapi") is not None
+
+
+def wav_bytes(seconds: float = 2.0, *, rate: int = 16000) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(rate)
+        writer.writeframesraw(b"\x00\x00" * int(seconds * rate))
+    return buffer.getvalue()
 
 
 class FakeRunner:
@@ -34,6 +47,7 @@ class FakeRunner:
             audio=str(audio_path),
             decoding="greedy",
             temperature=None,
+            finish_reason="stop",
         )
 
 
@@ -59,6 +73,7 @@ class BlockingRunner:
             audio=str(audio_path),
             decoding="greedy",
             temperature=None,
+            finish_reason="stop",
         )
 
 
@@ -96,13 +111,15 @@ class AppApiTest(unittest.TestCase):
 
             created = client.post(
                 "/api/jobs",
-                files={"file": ("sample.wav", b"audio", "audio/wav")},
+                files={"file": ("sample.wav", wav_bytes(), "audio/wav")},
                 data={
                     "prompt": "custom prompt",
                     "max_new_tokens": "5",
                     "max_len": "456",
                     "decoding": "sample",
                     "temperature": "0.7",
+                    "window_seconds": "2.5",
+                    "overlap_seconds": "0.5",
                 },
             )
             self.assertEqual(created.status_code, 200)
@@ -120,9 +137,13 @@ class AppApiTest(unittest.TestCase):
             self.assertEqual(job["inference"]["max_length"], 456)
             self.assertEqual(job["inference"]["decoding"], "sample")
             self.assertEqual(job["inference"]["temperature"], 0.7)
+            self.assertEqual(job["inference"]["window_seconds"], 2.5)
+            self.assertEqual(job["inference"]["overlap_seconds"], 0.5)
             self.assertEqual(job["usage"]["generated_tokens"], 5)
             self.assertEqual(job["usage"]["max_new_tokens"], 5)
-            self.assertTrue(job["usage"]["possibly_truncated"])
+            self.assertFalse(job["usage"]["possibly_truncated"])
+            self.assertTrue(job["usage"]["complete"])
+            self.assertEqual(job["usage"]["windows_completed"], 1)
             self.assertEqual(runner.calls[-1]["prompt"], "custom prompt")
             self.assertEqual(runner.calls[-1]["max_new_tokens"], 5)
             self.assertEqual(runner.calls[-1]["max_length"], 456)
@@ -149,6 +170,8 @@ class AppApiTest(unittest.TestCase):
             self.assertEqual(rerun_job["status"], "waiting_review")
             self.assertEqual(rerun_job["media_name"], "sample.wav")
             self.assertEqual(rerun_job["inference"]["max_new_tokens"], 10)
+            self.assertEqual(rerun_job["inference"]["window_seconds"], 2.5)
+            self.assertEqual(rerun_job["inference"]["overlap_seconds"], 0.5)
             self.assertEqual(runner.calls[-1]["max_new_tokens"], 10)
 
             segments = client.get(f"/api/jobs/{job_id}/segments").json()["segments"]
@@ -192,7 +215,7 @@ class AppApiTest(unittest.TestCase):
 
             created = client.post(
                 "/api/jobs",
-                files={"file": ("sample.wav", b"audio", "audio/wav")},
+                files={"file": ("sample.wav", wav_bytes(), "audio/wav")},
                 data={"max_new_tokens": "5"},
             )
             self.assertEqual(created.status_code, 200)
@@ -203,7 +226,8 @@ class AppApiTest(unittest.TestCase):
             self.assertEqual(running["status"], "transcribing")
             self.assertEqual(running["usage"]["generated_tokens"], 3)
             self.assertEqual(running["usage"]["max_new_tokens"], 5)
-            self.assertAlmostEqual(running["progress"], 0.55)
+            self.assertGreater(running["progress"], 0.4)
+            self.assertLess(running["progress"], 0.55)
 
             runner.release.set()
             finished = {}
@@ -214,6 +238,72 @@ class AppApiTest(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(finished["status"], "waiting_review")
             self.assertEqual(finished["usage"]["generated_tokens"], 5)
+
+    def test_invalid_window_settings_are_rejected(self):
+        from fastapi.testclient import TestClient
+        from moss_transcribe_diarize.app.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = create_app(model_path="fake-model", runs_dir=tmpdir)
+            client = TestClient(app)
+            for window, overlap, code in [
+                ("0", "0", "invalid_window_seconds"),
+                ("10", "10", "invalid_overlap_seconds"),
+                ("10", "-1", "invalid_overlap_seconds"),
+                ("10", "5.1", "invalid_overlap_seconds"),
+            ]:
+                with self.subTest(window=window, overlap=overlap):
+                    response = client.post(
+                        "/api/jobs",
+                        files={"file": ("sample.wav", wav_bytes(), "audio/wav")},
+                        data={"window_seconds": window, "overlap_seconds": overlap},
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.json()["code"], code)
+
+    def test_legacy_job_inherits_current_defaults_and_orphaned_workdir_is_removed(self):
+        from moss_transcribe_diarize.app.jobs import JobManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = JobManager(
+                tmpdir,
+                FakeRunner(),
+                prompt="prompt",
+                max_length=131072,
+                max_new_tokens=16,
+                window_seconds=60,
+                overlap_seconds=10,
+            )
+            job, _ = manager.create_job_for_upload("legacy.wav")
+            data = json.loads(job.job_path.read_text(encoding="utf-8"))
+            data["status"] = "transcribing"
+            for key in ("window_seconds", "overlap_seconds"):
+                data.pop(key, None)
+                data["inference"].pop(key, None)
+            outside = Path(tmpdir) / "outside"
+            victim = outside / "mtd-longform-victim"
+            victim.mkdir(parents=True)
+            (victim / "do-not-delete.txt").write_text("keep", encoding="utf-8")
+            data["job_dir"] = str(outside)
+            job.job_path.write_text(json.dumps(data), encoding="utf-8")
+            leftover = Path(job.job_dir) / "mtd-longform-crashed"
+            leftover.mkdir()
+            (leftover / "canonical.wav").write_bytes(b"partial")
+
+            reloaded = JobManager(
+                tmpdir,
+                FakeRunner(),
+                prompt="prompt",
+                max_length=131072,
+                max_new_tokens=16,
+                window_seconds=60,
+                overlap_seconds=10,
+            ).get_job(job.id)
+            self.assertEqual(reloaded.status, "failed")
+            self.assertEqual(reloaded.window_seconds, 60)
+            self.assertEqual(reloaded.overlap_seconds, 10)
+            self.assertFalse(leftover.exists())
+            self.assertTrue((victim / "do-not-delete.txt").exists())
 
 
 if __name__ == "__main__":

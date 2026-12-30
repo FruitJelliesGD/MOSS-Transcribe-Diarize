@@ -199,8 +199,19 @@ def generate_transcription(
     if input_callback is not None:
         input_callback(prompt_len)
     generation_config = copy.deepcopy(model.generation_config)
+    effective_max_new_tokens = max_new_tokens
+    if effective_max_new_tokens is not None and max_length and max_length > 0:
+        # ``max_length`` is the budget for the entire per-window sequence, not
+        # only the prompt. A window that cannot fit both parts is shortened by
+        # the longform coordinator and retried.
+        remaining = int(max_length) - prompt_len
+        if remaining <= 0:
+            raise ValueError(
+                f"Prompt/audio sequence consumes max_length={max_length}; no room remains for generated tokens"
+            )
+        effective_max_new_tokens = min(int(effective_max_new_tokens), remaining)
     if max_new_tokens is not None:
-        generation_config.max_new_tokens = max_new_tokens
+        generation_config.max_new_tokens = effective_max_new_tokens
     generation_config.do_sample = do_sample
     if do_sample and temperature is not None:
         generation_config.temperature = temperature
@@ -239,4 +250,40 @@ def generate_transcription(
         "text": text,
         "prompt_len": prompt_len,
         "generated_tokens": int(generated_ids.numel()),
+        "finish_reason": _generation_finish_reason(
+            generated_ids, generation_config, effective_max_new_tokens
+        ),
     }
+
+
+def _eos_token_ids(generation_config) -> set[int]:
+    value = getattr(generation_config, "eos_token_id", None)
+    if value is None:
+        return set()
+    if isinstance(value, int):
+        return {value}
+    if hasattr(value, "tolist"):
+        value = value.tolist()
+    if not isinstance(value, (list, tuple, set)):
+        return set()
+    result: set[int] = set()
+    for item in value:
+        if isinstance(item, int):
+            result.add(item)
+        elif isinstance(item, (list, tuple)):
+            result.update(int(entry) for entry in item if isinstance(entry, int))
+    return result
+
+
+def _generation_finish_reason(generated_ids, generation_config, token_budget: int | None) -> str:
+    """Distinguish a natural EOS at the budget from actual length truncation."""
+
+    count = int(generated_ids.numel()) if hasattr(generated_ids, "numel") else len(generated_ids)
+    if token_budget is None or count < int(token_budget):
+        return "stop"
+    if count:
+        last = generated_ids[-1]
+        last_id = int(last.item()) if hasattr(last, "item") else int(last)
+        if last_id in _eos_token_ids(generation_config):
+            return "stop"
+    return "length"

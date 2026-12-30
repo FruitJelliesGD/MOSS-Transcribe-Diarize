@@ -86,16 +86,52 @@ class TranscriptStreamParser:
             elif state == self._AFTER_END:
                 self._after_end(ch, emit)
 
-    def close(self) -> list[TranscriptSegment]:
-        """Finish the stream and return a final segment if one is complete."""
+    def close(self, *, allow_incomplete_end: bool = False, end_time: float | None = None) -> list[TranscriptSegment]:
+        """Finish the stream.
+
+        With ``allow_incomplete_end``, text for a fully identified start time and
+        speaker but without a closing timestamp is returned with ``end_time``.
+        Long-media callers use this only for the boundary segment of a finite
+        window; normal parsing keeps its strict behavior.
+        """
         segments: list[TranscriptSegment] = []
-        self.close_into(segments.append)
+        self.close_into(
+            segments.append,
+            allow_incomplete_end=allow_incomplete_end,
+            end_time=end_time,
+        )
         return segments
 
-    def close_into(self, emit: Callable[[TranscriptSegment], None]) -> None:
+    def close_into(
+        self,
+        emit: Callable[[TranscriptSegment], None],
+        *,
+        allow_incomplete_end: bool = False,
+        end_time: float | None = None,
+    ) -> None:
         """Finish the stream and send a final complete segment to ``emit``."""
         if self._state == self._AFTER_END:
             self._emit_segment(emit)
+        elif (
+            allow_incomplete_end
+            and self._state in {self._READ_TEXT, self._READ_END}
+            and self._start is not None
+            and self._speaker is not None
+            and end_time is not None
+            and end_time >= self._start
+        ):
+            text = "".join(self._text)
+            if self.strip_text:
+                text = text.strip()
+            if text or not self.skip_empty:
+                emit(
+                    TranscriptSegment(
+                        start=self._start,
+                        end=float(end_time),
+                        speaker=self._speaker,
+                        text=text,
+                    )
+                )
         self.reset()
 
     def _seek_start(self, ch: str) -> None:
