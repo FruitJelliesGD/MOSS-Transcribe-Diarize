@@ -85,15 +85,35 @@ class AppI18nApiTest(unittest.TestCase):
     def test_job_and_file_errors_include_stable_codes(self):
         missing = self.client.get("/api/jobs/not-found")
         self.assert_error(missing, 404, "job_not_found")
+        self.assert_error(self.client.get("/api/jobs/not-found/output"), 404, "job_not_found")
 
         job, _ = self.app.state.manager.create_job_for_upload("sample.wav")
         self.assert_error(self.client.delete(f"/api/jobs/{job.id}"), 409, "job_running")
         self.assert_error(self.client.get(f"/api/jobs/{job.id}/media"), 404, "media_missing")
+        self.assert_error(self.client.get(f"/api/jobs/{job.id}/output"), 404, "file_not_ready")
         self.assert_error(
             self.client.get(f"/api/jobs/{job.id}/download?kind=srt"),
             404,
             "file_not_ready",
         )
+
+    def test_rendered_video_endpoint_is_inline_without_changing_download(self):
+        job, _ = self.app.state.manager.create_job_for_upload("clip.mp4")
+        self.assertFalse(self.client.get(f"/api/jobs/{job.id}").json()["files"]["mp4_available"])
+        job.output_path.write_bytes(b"rendered-video")
+
+        response = self.client.get(f"/api/jobs/{job.id}/output")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"rendered-video")
+        self.assertEqual(response.headers["content-type"], "video/mp4")
+        self.assertTrue(response.headers["content-disposition"].startswith("inline;"))
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertTrue(self.client.get(f"/api/jobs/{job.id}").json()["files"]["mp4_available"])
+
+        download = self.client.get(f"/api/jobs/{job.id}/download?kind=mp4")
+        self.assertEqual(download.status_code, 200)
+        self.assertTrue(download.headers["content-disposition"].startswith("attachment;"))
 
     def test_validation_errors_include_stable_codes(self):
         cases = [
@@ -131,6 +151,13 @@ class AppI18nApiTest(unittest.TestCase):
         with patch("moss_transcribe_diarize.app.jobs.detect_ffmpeg", return_value=Available()):
             no_subtitles = self.client.post(f"/api/jobs/{job.id}/render", json={"style": {}})
         self.assert_error(no_subtitles, 503, "subtitles_unavailable")
+
+        with (
+            patch("moss_transcribe_diarize.app.jobs.detect_ffmpeg", return_value=Available()),
+            patch("moss_transcribe_diarize.app.jobs.has_video_stream", return_value=False),
+        ):
+            audio_only = self.client.post(f"/api/jobs/{job.id}/render", json={"style": {}})
+        self.assert_error(audio_only, 422, "no_video_stream")
 
     def assert_error(self, response, status: int, code: str):
         self.assertEqual(response.status_code, status)

@@ -43,6 +43,25 @@ def probe_media(path: str | Path) -> dict[str, Any]:
     return json.loads(completed.stdout or "{}")
 
 
+def has_video_stream(path: str | Path) -> bool | None:
+    """Return whether media has a renderable video stream when it can be probed."""
+    try:
+        media = probe_media(path)
+    except Exception:
+        return None
+    streams = media.get("streams")
+    if not isinstance(streams, list):
+        return None
+    for stream in streams:
+        if not isinstance(stream, dict) or stream.get("codec_type") != "video":
+            continue
+        disposition = stream.get("disposition") or {}
+        if isinstance(disposition, dict) and disposition.get("attached_pic"):
+            continue
+        return True
+    return False
+
+
 def probe_video_size(path: str | Path, *, default: tuple[int, int] = (1920, 1080)) -> tuple[int, int]:
     try:
         media = probe_media(path)

@@ -10,6 +10,9 @@ import {
 const RUNNING_STATES = new Set(['queued', 'loading_model', 'preparing_audio', 'transcribing', 'merging', 'postprocessing', 'rendering']);
 const EDIT_STATES = new Set(['waiting_review', 'rendering', 'done']);
 const TERMINAL_STATES = new Set(['waiting_review', 'done', 'failed', 'cancelled']);
+const AUDIO_ONLY_EXTENSIONS = new Set([
+  'aac', 'aif', 'aiff', 'amr', 'flac', 'm4a', 'mp3', 'oga', 'ogg', 'opus', 'wav', 'wma'
+]);
 const fileInput = document.querySelector('#file');
 const importTitleEl = document.querySelector('#importTitle');
 const rerunSourceEl = document.querySelector('#rerunSource');
@@ -35,6 +38,7 @@ const importView = document.querySelector('#importView');
 const processingView = document.querySelector('#processingView');
 const workbench = document.querySelector('#workbench');
 const runtimeEl = document.querySelector('#runtime');
+const modelSummaryEl = document.querySelector('#modelSummary');
 const jobListEl = document.querySelector('#jobList');
 const jobCountEl = document.querySelector('#jobCount');
 const importErrorEl = document.querySelector('#importError');
@@ -49,12 +53,16 @@ const taskUsageEl = document.querySelector('#taskUsage');
 const taskParamsEl = document.querySelector('#taskParams');
 const taskNoticeEl = document.querySelector('#taskNotice');
 const modelInfoEl = document.querySelector('#modelinfo');
+const audioOnlyNoticeEl = document.querySelector('#audioOnlyNotice');
 const tbody = document.querySelector('#segments');
 const speakerMapEl = document.querySelector('#speakerMap');
 const videoStage = document.querySelector('#videoStage');
 const videoShell = document.querySelector('.video-shell');
 const preview = document.querySelector('#preview');
 const subtitleOverlay = document.querySelector('#subtitleOverlay');
+const previewToolbarEl = document.querySelector('#previewToolbar');
+const previewModeToggleEl = document.querySelector('#previewModeToggle');
+const previewErrorEl = document.querySelector('#previewError');
 const downloads = document.querySelector('#downloads');
 const localeSelect = document.querySelector('#localeSelect');
 let jobs = [];
@@ -71,7 +79,10 @@ let saveStatusTimer = 0;
 let speakerNameMap = {};
 let previewSyncRequest = null;
 let previewSyncRequestKind = null;
+let previewViewingOutput = false;
+let previewErrorKey = '';
 let runtimeState = 'checking';
+let runtimeModelInfo = {};
 let currentSaveState = 'saved';
 let currentSaveMessageKey = 'save.saved';
 let currentSaveMessageParams = {};
@@ -93,16 +104,19 @@ async function refreshRuntime() {
     const data = await res.json();
     ffmpegAvailable = !!(data.ffmpeg && data.ffmpeg.available);
     runtimeState = ffmpegAvailable ? 'available' : 'unavailable';
+    runtimeModelInfo = data.model || {};
     renderRuntimeStatus();
     if (importErrorDescriptor && importErrorDescriptor.fallbackKey === 'runtime.connectionHelp') clearImportError();
-    renderBtn.disabled = !ffmpegAvailable;
+    updateBurnAction(currentJob);
     applyInferenceDefaults(data.inference || {});
-    renderModelInfo(data.model || {});
+    renderModelInfo(runtimeModelInfo);
   } catch (err) {
     ffmpegAvailable = false;
     runtimeState = 'apiUnavailable';
+    runtimeModelInfo = {};
     renderRuntimeStatus();
-    renderBtn.disabled = true;
+    updateBurnAction(currentJob);
+    renderModelInfo({});
     setImportError(null, 'runtime.connectionHelp');
   }
 }
@@ -139,17 +153,48 @@ function applyInferenceDefaults(defaults) {
   updateDecodingControls();
 }
 
+function compactModelPath(path) {
+  const parts = String(path || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts.slice(-2).join('/') || String(path || '');
+}
+
 function renderModelInfo(model) {
   const parts = [];
+  if (model.backend) parts.push(t('model.backend', { value: model.backend }));
+  if (model.device) parts.push(t('model.device', { value: model.device }));
+  if (model.dtype) parts.push(t('model.dtype', { value: model.dtype }));
   if (model.path) {
-    const pathParts = String(model.path).split('/');
-    parts.push(pathParts.slice(-2).join('/'));
+    parts.push(t('model.path', { value: compactModelPath(model.path) }));
   }
-  if (model.device) parts.push(model.device);
-  if (model.dtype) parts.push(model.dtype);
   const processor = model.processor || {};
-  if (processor.time_marker_every_seconds) parts.push('time marker ' + processor.time_marker_every_seconds + 's');
-  modelInfoEl.textContent = parts.join(' · ');
+  const detailParts = [...parts];
+  if (processor.time_marker_every_seconds) {
+    detailParts.push(t('model.timeMarker', { value: processor.time_marker_every_seconds }));
+  }
+  const summary = parts.join(' · ') || t('model.unavailable');
+  const details = detailParts.join(' · ') || summary;
+  modelSummaryEl.textContent = summary;
+  modelSummaryEl.title = model.path ? details + ' · ' + model.path : details;
+  modelInfoEl.textContent = details;
+}
+
+function isAudioOnlyJob(job) {
+  if (!job) return false;
+  const name = String(job.media_name || job.input_path || '').split(/[?#]/, 1)[0];
+  const match = name.match(/\.([A-Za-z0-9]+)$/);
+  return !!match && AUDIO_ONLY_EXTENSIONS.has(match[1].toLowerCase());
+}
+
+function updateBurnAction(job = currentJob) {
+  const rendering = !!job && job.status === 'rendering';
+  const audioOnly = isAudioOnlyJob(job);
+  renderBtn.disabled = !job || !ffmpegAvailable || rendering || audioOnly;
+  if (!ffmpegAvailable) renderBtn.textContent = t('actions.ffmpegUnavailable');
+  else if (rendering) renderBtn.textContent = t('actions.burning');
+  else if (audioOnly) renderBtn.textContent = t('actions.audioOnly');
+  else renderBtn.textContent = t('actions.burnVideo');
+  audioOnlyNoticeEl.textContent = audioOnly ? t('notice.audioOnly') : '';
+  audioOnlyNoticeEl.classList.toggle('is-hidden', !audioOnly);
 }
 
 function updateDecodingControls() {
@@ -252,7 +297,13 @@ fileInput.addEventListener('change', () => {
   if (rerunDraftJob) resetImportMode();
   const file = fileInput.files[0];
   if (file) {
+    previewViewingOutput = false;
+    previewToolbarEl.classList.add('is-hidden');
+    previewModeToggleEl.classList.add('is-hidden');
+    clearPreviewError();
     stopPreviewSync();
+    preview.dataset.jobId = '';
+    preview.dataset.mode = 'source';
     preview.src = URL.createObjectURL(file);
     resetVideoStage();
   }
@@ -296,7 +347,7 @@ saveBtn.addEventListener('click', async () => {
 });
 
 renderBtn.addEventListener('click', async () => {
-  if (!currentJob || !ffmpegAvailable) return;
+  if (!currentJob || !ffmpegAvailable || currentJob.status === 'rendering' || isAudioOnlyJob(currentJob)) return;
   const saved = await saveSegments();
   if (!saved) return;
   const style = collectSubtitleStyle();
@@ -332,6 +383,15 @@ preview.addEventListener('ended', () => {
 preview.addEventListener('loadedmetadata', () => {
   fitVideoStageToMedia();
   syncActiveSegment();
+});
+preview.addEventListener('error', () => {
+  if (!currentJob || !previewViewingOutput) return;
+  setPreviewErrorKey('errors.outputPreviewFailed');
+  setPreviewElement(currentJob, false, { preserveTime: true, keepError: true });
+});
+previewModeToggleEl.addEventListener('click', () => {
+  if (!currentJob || !hasRenderedOutput(currentJob)) return;
+  setPreviewElement(currentJob, !previewViewingOutput, { preserveTime: true });
 });
 window.addEventListener('resize', () => {
   scheduleLayoutFit();
@@ -497,18 +557,90 @@ function showProcessing(job) {
 
 async function showEditor(job, options = {}) {
   applySubtitleStyle(job.subtitle_style || {});
+  syncPreviewMode(job);
   updateEditorChrome(job);
   setVisible(workbench);
-  const mediaUrl = apiUrl(`api/jobs/${job.id}/media`);
-  if (preview.dataset.jobId !== job.id) {
-    stopPreviewSync();
-    preview.dataset.jobId = job.id;
-    preview.src = mediaUrl;
-    resetVideoStage();
-  }
   renderDownloads(job.status);
   if (!options.skipSegments) await loadSegments(job.id);
   fitVideoStageToMedia();
+}
+
+function hasRenderedOutput(job) {
+  return !!(
+    job
+    && job.status === 'done'
+    && job.files
+    && job.files.mp4_available
+  );
+}
+
+function previewUrl(job, outputMode) {
+  if (!outputMode) return apiUrl(`api/jobs/${job.id}/media`);
+  const version = encodeURIComponent(job.updated_at || Date.now());
+  return apiUrl(`api/jobs/${job.id}/output`) + `?v=${version}`;
+}
+
+function clearPreviewError() {
+  previewErrorKey = '';
+  renderPreviewError();
+}
+
+function setPreviewErrorKey(key) {
+  previewErrorKey = key;
+  renderPreviewError();
+}
+
+function renderPreviewError() {
+  previewErrorEl.textContent = previewErrorKey ? t(previewErrorKey) : '';
+  previewErrorEl.classList.toggle('is-hidden', !previewErrorKey);
+}
+
+function updatePreviewModeControls(job) {
+  const canViewOutput = hasRenderedOutput(job);
+  previewToolbarEl.classList.toggle('is-hidden', !canViewOutput);
+  previewModeToggleEl.classList.toggle('is-hidden', !canViewOutput);
+  previewModeToggleEl.disabled = !canViewOutput;
+  previewModeToggleEl.textContent = previewViewingOutput
+    ? t('actions.showSource')
+    : t('actions.showOutput');
+  if (previewViewingOutput) {
+    subtitleOverlay.classList.remove('visible');
+    subtitleOverlay.replaceChildren();
+  }
+}
+
+function setPreviewElement(job, outputMode, options = {}) {
+  const nextOutputMode = !!(outputMode && hasRenderedOutput(job));
+  const restoreTime = options.preserveTime ? Number(preview.currentTime || 0) : 0;
+  stopPreviewSync();
+  if (restoreTime > 0) {
+    preview.addEventListener('loadedmetadata', () => {
+      try {
+        preview.currentTime = restoreTime;
+      } catch (err) {}
+    }, { once: true });
+  }
+  previewViewingOutput = nextOutputMode;
+  preview.dataset.jobId = job.id;
+  preview.dataset.mode = nextOutputMode ? 'output' : 'source';
+  preview.src = previewUrl(job, nextOutputMode);
+  preview.load();
+  resetVideoStage();
+  if (!options.keepError) clearPreviewError();
+  updatePreviewModeControls(job);
+  updateSubtitlePreview();
+}
+
+function syncPreviewMode(job) {
+  if (preview.dataset.jobId !== job.id) {
+    setPreviewElement(job, false);
+    return;
+  }
+  if (previewViewingOutput && !hasRenderedOutput(job)) {
+    setPreviewElement(job, false, { preserveTime: true });
+    return;
+  }
+  updatePreviewModeControls(job);
 }
 
 function updateEditorChrome(job, options = {}) {
@@ -522,10 +654,8 @@ function updateEditorChrome(job, options = {}) {
     else if (truncationWarning(job)) setTaskNoticeKey('notice.truncatedShort', 'warning');
     else setTaskNotice('', '');
   }
-  renderBtn.disabled = !ffmpegAvailable || job.status === 'rendering';
-  renderBtn.textContent = job.status === 'rendering'
-    ? t('actions.burning')
-    : ffmpegAvailable ? t('actions.burnVideo') : t('actions.ffmpegUnavailable');
+  updateBurnAction(job);
+  syncPreviewMode(job);
   updateRerunAction(job);
   setSaveState(editorDirty ? 'dirty' : 'saved', editorDirty ? 'save.dirty' : 'save.saved');
   renderDownloads(job.status);
@@ -640,9 +770,14 @@ async function deleteJob(jobId) {
   if (currentJob && currentJob.id === jobId) {
     currentJob = null;
     stopPreviewSync();
+    previewViewingOutput = false;
     preview.removeAttribute('src');
     preview.removeAttribute('data-job-id');
+    preview.removeAttribute('data-mode');
     preview.load();
+    previewToolbarEl.classList.add('is-hidden');
+    previewModeToggleEl.classList.add('is-hidden');
+    clearPreviewError();
     tbody.innerHTML = '';
     downloads.innerHTML = '';
     setEditorDirty(false);
@@ -972,6 +1107,11 @@ function scrollSegmentRowIntoView(tr) {
 }
 
 function updateSubtitlePreview(segments, activeIndexes) {
+  if (previewViewingOutput) {
+    subtitleOverlay.classList.remove('visible');
+    subtitleOverlay.replaceChildren();
+    return;
+  }
   segments = segments || collectSegments();
   activeIndexes = activeIndexes || activeSegmentIndexesAt(Number(preview.currentTime || 0), segments);
   const visibleIndexes = activeIndexes.filter((index) => segments[index] && segments[index].text);
@@ -1038,7 +1178,7 @@ function renderDownloads(status) {
     ['ass', 'ASS'],
     ['transcript', t('outputs.transcript')]
   ];
-  if (status === 'done') links.push(['mp4', 'MP4']);
+  if (status === 'done' && hasRenderedOutput(currentJob)) links.push(['mp4', 'MP4']);
   downloads.innerHTML = links.map(([kind, label]) =>
     `<a href="${apiUrl(`api/jobs/${currentJob.id}/download?kind=${kind}`)}" target="_blank">${label}</a>`
   ).join('');
@@ -1094,6 +1234,7 @@ function statusLabel(status) {
 function refreshLocalizedUI() {
   localeSelect.value = getLocale();
   renderRuntimeStatus();
+  renderModelInfo(runtimeModelInfo);
   setSidebarCollapsed(document.body.classList.contains('sidebar-collapsed'), false);
   renderJobList();
   setSaveState(currentSaveState, currentSaveMessageKey, currentSaveMessageParams);
@@ -1120,6 +1261,7 @@ function refreshLocalizedUI() {
     processMetaEl.textContent = t('processing.preparing');
   }
   renderImportError();
+  renderPreviewError();
   renderTaskNotice();
 }
 

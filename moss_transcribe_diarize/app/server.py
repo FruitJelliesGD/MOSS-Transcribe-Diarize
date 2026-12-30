@@ -25,6 +25,7 @@ ERROR_STATUS_CODES = {
     "invalid_temperature": 400,
     "ffmpeg_unavailable": 503,
     "subtitles_unavailable": 503,
+    "no_video_stream": 422,
     "file_not_ready": 404,
 }
 
@@ -260,6 +261,20 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return FileResponse(path, filename=manager.download_filename(job_id, kind))
+
+    @app.get("/api/jobs/{job_id}/output")
+    def output(job_id: str):
+        try:
+            path = manager.download_path(job_id, "mp4")
+        except JobManagerError as exc:
+            return manager_error_response(exc)
+        return FileResponse(
+            path,
+            media_type="video/mp4",
+            filename=path.name,
+            content_disposition_type="inline",
+            headers={"Cache-Control": "no-store"},
+        )
 
     return app
 
