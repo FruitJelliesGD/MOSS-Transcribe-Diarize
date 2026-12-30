@@ -19,6 +19,7 @@ from moss_transcribe_diarize.subtitle import (
     export_ass,
     export_json,
     export_srt,
+    segment_subtitles,
     subtitle_segments_from_transcript,
     write_text,
 )
@@ -617,6 +618,7 @@ class JobManager:
             job.raw_transcript_path.write_text(result.text, encoding="utf-8")
             self._assert_job_active(job, token)
             segments = subtitle_segments_from_transcript(result.text, postprocess=False)
+            segments = segment_subtitles(segments)
             self._write_subtitle_files(job, segments, cancel_token=token)
             self._assert_job_active(job, token)
             with self._state_lock:

@@ -8,9 +8,11 @@ from pathlib import Path
 from moss_transcribe_diarize.inference_utils import DEFAULT_PROMPT
 from moss_transcribe_diarize.longform import LongformOptions, LongformTranscriber
 from moss_transcribe_diarize.subtitle import (
+    DEFAULT_MAX_CHARS,
     export_ass,
     export_json,
     export_srt,
+    segment_subtitles,
     subtitle_segments_from_transcript,
     write_text,
 )
@@ -43,12 +45,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--overlap-seconds", type=float, default=30.0, help="Minimum overlap between adjacent windows; cannot exceed half a window.")
     parser.add_argument("--decoding", choices=["greedy", "sample"], default="greedy")
     parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_MAX_CHARS,
+        help="Maximum characters per single-line subtitle cue (default: 30).",
+    )
     parser.add_argument("--render", action="store_true", help="Burn subtitle.ass into output.mp4 with FFmpeg.")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.max_chars < 1:
+        raise SystemExit("--max-chars must be at least 1.")
     input_path = Path(args.input).expanduser()
     out_dir = Path(args.out_dir or f"runs/cli_{time.strftime('%Y%m%d_%H%M%S')}").expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -81,6 +91,7 @@ def main() -> None:
         temperature=args.temperature,
     )
     segments = subtitle_segments_from_transcript(result.text, postprocess=False)
+    segments = segment_subtitles(segments, max_chars=args.max_chars)
 
     raw_transcript = write_text(out_dir / "raw_transcript.txt", result.text)
     segments_path = write_text(out_dir / "segments.json", export_json(segments))
