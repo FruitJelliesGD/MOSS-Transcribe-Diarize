@@ -45,7 +45,7 @@
         <button id="newTask" class="primary sidebar-primary" data-i18n="actions.importMedia">导入媒体</button>
       </div>
       <div
-        class="task-controls"
+        class="task-controls is-hidden"
         role="search"
         data-i18n-aria-label="jobs.searchLabel"
         aria-label="搜索和筛选任务"
@@ -218,10 +218,14 @@
                   <button id="splitSegment" class="small ghost" type="button" data-i18n="editor.splitAtPlayback">在播放处拆分</button>
                   <button id="mergeSegment" class="small ghost" type="button" data-i18n="editor.mergeNext">与下一行合并</button>
                 </div>
-                <div class="toolbar-group">
-                  <button id="startAtPlayback" class="small ghost" type="button" data-i18n="editor.startAtPlayback">开始设为播放时间</button>
-                  <button id="endAtPlayback" class="small ghost" type="button" data-i18n="editor.endAtPlayback">结束设为播放时间</button>
-                </div>
+                <details class="toolbar-more">
+                  <summary data-i18n="editor.moreActions">更多</summary>
+                  <div class="toolbar-more-panel">
+                    <button id="startAtPlayback" class="small ghost" type="button" data-i18n="editor.startAtPlayback">开始设为播放时间</button>
+                    <button id="endAtPlayback" class="small ghost" type="button" data-i18n="editor.endAtPlayback">结束设为播放时间</button>
+                  </div>
+                </details>
+                <button id="toggleFindRow" class="small ghost" type="button" data-i18n="editor.findToggle">查找替换</button>
                 <label class="inline-toggle" title="" data-i18n-title="editor.followPlaybackHint">
                   <input id="followPlayback" type="checkbox" checked />
                   <span data-i18n="editor.followPlayback">跟随播放</span>
@@ -231,6 +235,7 @@
                 class="editor-find-row"
                 role="search"
                 data-i18n-aria-label="editor.findToolbar"
+                hidden
               >
                 <input
                   id="subtitleFind"
@@ -283,12 +288,15 @@
                 <span id="taskStatus" class="pill" data-i18n="status.waiting_review">待校对</span>
               </div>
               <div id="selectedName" class="task-title"></div>
-              <div id="taskUsage" class="meta task-meta"></div>
-              <div id="taskParams" class="meta task-meta"></div>
+              <details class="task-details">
+                <summary data-i18n="jobs.details">任务详情</summary>
+                <div id="taskUsage" class="meta task-meta"></div>
+                <div id="taskParams" class="meta task-meta"></div>
+              </details>
               <div id="taskNotice" class="task-notice is-hidden"></div>
               <button id="render" class="warn primary-action" data-i18n="actions.burnVideo">烧录视频</button>
               <button id="cancelRender" class="ghost" data-i18n="actions.cancelBurn" hidden>取消烧录</button>
-              <div id="audioOnlyNotice" class="task-notice warning is-hidden"></div>
+              <div id="audioOnlyNotice" class="task-notice audio-only-note is-hidden"></div>
               <div class="secondary-actions">
                 <div>
                   <button id="save" class="primary is-hidden" data-i18n="actions.saveChanges">保存修改</button>
@@ -300,8 +308,8 @@
             <div class="group">
               <label data-i18n="speaker.names">说话人名称</label>
               <div id="speakerMap" class="speaker-map"></div>
-              <div class="speaker-batch">
-                <label for="batchSpeakerTarget" data-i18n="editor.batchSpeakerTitle">批量替换说话人</label>
+              <details class="speaker-batch">
+                <summary data-i18n="editor.batchSpeakerTitle">批量替换说话人</summary>
                 <div class="speaker-batch-fields">
                   <select id="batchSpeakerTarget" data-i18n-aria-label="editor.batchSpeakerSource"></select>
                   <input
@@ -313,9 +321,15 @@
                   />
                 </div>
                 <button id="batchSpeakerApply" class="small ghost" type="button" data-i18n="editor.batchSpeakerApply">替换全部字幕行</button>
-              </div>
+              </details>
             </div>
             <div class="group">
+              <label data-i18n="outputs.title">输出</label>
+              <div class="downloads" id="downloads"></div>
+            </div>
+            <details class="group inspector-section">
+              <summary data-i18n="style.title">字幕样式</summary>
+              <div class="inspector-section-body">
               <div class="row">
                 <div>
                   <label for="fontSize" data-i18n="style.fontSize">字号</label>
@@ -336,11 +350,8 @@
                   <select id="speakerColors"><option value="true" data-i18n="options.bySpeaker">按说话人</option><option value="false" data-i18n="options.uniform">统一</option></select>
                 </div>
               </div>
-            </div>
-            <div class="group">
-              <label data-i18n="outputs.title">输出</label>
-              <div class="downloads" id="downloads"></div>
-            </div>
+              </div>
+            </details>
           </div>
         </div>
       </section>

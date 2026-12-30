@@ -47,6 +47,7 @@ const runtimeEl = document.querySelector('#runtime');
 const modelSummaryEl = document.querySelector('#modelSummary');
 const jobListEl = document.querySelector('#jobList');
 const jobCountEl = document.querySelector('#jobCount');
+const taskControlsEl = document.querySelector('.task-controls');
 const jobSearchInput = document.querySelector('#jobSearch');
 const jobStatusFilter = document.querySelector('#jobStatusFilter');
 const jobSortSelect = document.querySelector('#jobSort');
@@ -84,6 +85,8 @@ const replaceOneBtn = document.querySelector('#replaceOne');
 const replaceAllBtn = document.querySelector('#replaceAll');
 const editorStatusEl = document.querySelector('#editorStatus');
 const editorValidationEl = document.querySelector('#editorValidation');
+const editorFindRowEl = document.querySelector('.editor-find-row');
+const toggleFindRowBtn = document.querySelector('#toggleFindRow');
 const batchSpeakerTarget = document.querySelector('#batchSpeakerTarget');
 const batchSpeakerReplacement = document.querySelector('#batchSpeakerReplacement');
 const batchSpeakerApplyBtn = document.querySelector('#batchSpeakerApply');
@@ -114,6 +117,8 @@ let previewSyncRequest = null;
 let previewSyncRequestKind = null;
 let previewViewingOutput = false;
 let previewErrorKey = '';
+let autoCollapsedSidebar = false;
+let compactSidebarUserOverride = false;
 let runtimeState = 'checking';
 let runtimeModelInfo = {};
 let currentSaveState = 'saved';
@@ -213,19 +218,29 @@ function compactModelPath(path) {
 }
 
 function renderModelInfo(model) {
-  const parts = [];
-  if (model.backend) parts.push(t('model.backend', { value: model.backend }));
-  if (model.device) parts.push(t('model.device', { value: model.device }));
-  if (model.dtype) parts.push(t('model.dtype', { value: model.dtype }));
+  const detailParts = [];
+  const summaryParts = [];
+  if (model.backend) {
+    detailParts.push(t('model.backend', { value: model.backend }));
+    summaryParts.push(model.backend);
+  }
+  if (model.device) {
+    detailParts.push(t('model.device', { value: model.device }));
+    summaryParts.push(model.device);
+  }
+  if (model.dtype) {
+    detailParts.push(t('model.dtype', { value: model.dtype }));
+    summaryParts.push(model.dtype);
+  }
   if (model.path) {
-    parts.push(t('model.path', { value: compactModelPath(model.path) }));
+    detailParts.push(t('model.path', { value: compactModelPath(model.path) }));
+    summaryParts.push(compactModelPath(model.path));
   }
   const processor = model.processor || {};
-  const detailParts = [...parts];
   if (processor.time_marker_every_seconds) {
     detailParts.push(t('model.timeMarker', { value: processor.time_marker_every_seconds }));
   }
-  const summary = parts.join(' · ') || t('model.unavailable');
+  const summary = summaryParts.join(' · ') || t('model.unavailable');
   const details = detailParts.join(' · ') || summary;
   modelSummaryEl.textContent = summary;
   modelSummaryEl.title = model.path ? details + ' · ' + model.path : details;
@@ -242,10 +257,11 @@ function isAudioOnlyJob(job) {
 function updateBurnAction(job = currentJob) {
   const rendering = !!job && job.status === 'rendering';
   const audioOnly = isAudioOnlyJob(job);
+  workbench.classList.toggle('audio-only-job', audioOnly);
+  renderBtn.classList.toggle('is-hidden', audioOnly);
   renderBtn.disabled = !job || !ffmpegAvailable || rendering || audioOnly;
   if (!ffmpegAvailable) renderBtn.textContent = t('actions.ffmpegUnavailable');
   else if (rendering) renderBtn.textContent = t('actions.burning');
-  else if (audioOnly) renderBtn.textContent = t('actions.audioOnly');
   else renderBtn.textContent = t('actions.burnVideo');
   audioOnlyNoticeEl.textContent = audioOnly ? t('notice.audioOnly') : '';
   audioOnlyNoticeEl.classList.toggle('is-hidden', !audioOnly);
@@ -281,6 +297,27 @@ function restoreSidebarState() {
     setSidebarCollapsed(localStorage.getItem('mtdSidebarCollapsed') === '1', false);
   } catch (err) {
     setSidebarCollapsed(false);
+  }
+}
+
+function applyViewportSidebarPolicy() {
+  const width = window.innerWidth;
+  const compact = width > 900 && width <= 1150;
+  if (compact) {
+    if (!compactSidebarUserOverride && !document.body.classList.contains('sidebar-collapsed')) {
+      autoCollapsedSidebar = true;
+      setSidebarCollapsed(true, false);
+    }
+    return;
+  }
+  compactSidebarUserOverride = false;
+  if (autoCollapsedSidebar) {
+    autoCollapsedSidebar = false;
+    let stored = false;
+    try {
+      stored = localStorage.getItem('mtdSidebarCollapsed') === '1';
+    } catch (err) {}
+    setSidebarCollapsed(stored, false);
   }
 }
 
@@ -467,6 +504,10 @@ newTaskBtn.addEventListener('click', openImportViewFromUser);
 openNewBtn.addEventListener('click', openImportViewFromUser);
 refreshJobsBtn.addEventListener('click', () => refreshJobs());
 sidebarToggleBtn.addEventListener('click', () => {
+  if (window.innerWidth > 900 && window.innerWidth <= 1150) {
+    compactSidebarUserOverride = true;
+    autoCollapsedSidebar = false;
+  }
   setSidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'));
 });
 deleteCurrentBtn.addEventListener('click', async () => {
@@ -485,6 +526,7 @@ cancelRenderBtn.addEventListener('click', async () => {
 jobSearchInput.addEventListener('input', renderJobList);
 jobStatusFilter.addEventListener('change', renderJobList);
 jobSortSelect.addEventListener('change', renderJobList);
+toggleFindRowBtn.addEventListener('click', () => setEditorFindVisible(editorFindRowEl.hidden));
 
 jobListEl.addEventListener('click', async (event) => {
   const deleteButton = event.target.closest('[data-delete-id]');
@@ -555,8 +597,17 @@ addSegmentBtn.addEventListener('click', addSegment);
 deleteSegmentBtn.addEventListener('click', deleteSelectedSegment);
 splitSegmentBtn.addEventListener('click', splitSelectedSegmentAtPlayback);
 mergeSegmentBtn.addEventListener('click', mergeSelectedWithNext);
-startAtPlaybackBtn.addEventListener('click', () => setSelectedSegmentTime('start'));
-endAtPlaybackBtn.addEventListener('click', () => setSelectedSegmentTime('end'));
+startAtPlaybackBtn.addEventListener('click', () => {
+  setSelectedSegmentTime('start');
+  closeToolbarMore();
+});
+endAtPlaybackBtn.addEventListener('click', () => {
+  setSelectedSegmentTime('end');
+  closeToolbarMore();
+});
+document.addEventListener('click', (event) => {
+  if (event.target instanceof Element && !event.target.closest('.toolbar-more')) closeToolbarMore();
+});
 followPlaybackToggle.addEventListener('change', () => {
   if (!followPlaybackToggle.checked) return;
   syncActiveSegment(undefined, false);
@@ -608,6 +659,7 @@ previewModeToggleEl.addEventListener('click', () => {
   setPreviewElement(currentJob, !previewViewingOutput, { preserveTime: true });
 });
 window.addEventListener('resize', () => {
+  applyViewportSidebarPolicy();
   scheduleLayoutFit();
 });
 if ('ResizeObserver' in window) {
@@ -681,6 +733,11 @@ document.addEventListener('keydown', (event) => {
   if (workbench.classList.contains('is-hidden')) return;
   if (!event.ctrlKey && !event.metaKey) return;
   const key = String(event.key || '').toLowerCase();
+  if (key === 'f') {
+    event.preventDefault();
+    setEditorFindVisible(true);
+    return;
+  }
   const canvasTarget = event.target instanceof Element ? event.target : null;
   const editingNativeText = canvasTarget && (
     canvasTarget.matches('input, textarea, select')
@@ -763,7 +820,7 @@ function jobTimeFormatter(options) {
   return jobTimeFormatterCache.get(cacheKey);
 }
 
-function formatJobTimestamp(value, exact = false) {
+function formatJobTimestamp(value, exact = false, compact = false) {
   const timestamp = jobTimestampMs(value);
   if (timestamp == null) return '';
   const date = new Date(timestamp);
@@ -777,13 +834,20 @@ function formatJobTimestamp(value, exact = false) {
       minute: '2-digit',
       second: '2-digit',
     }
-    : {
+    : compact
+      ? {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      }
+      : {
       year: 'numeric',
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
-    };
+      };
   return jobTimeFormatter(options).format(date);
 }
 
@@ -848,6 +912,21 @@ function jobProgressPercent(job) {
   return Math.round(Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0)) * 100);
 }
 
+function compactJobUsage(job) {
+  const usage = job.usage || {};
+  const inference = job.inference || {};
+  const max = usage.max_new_tokens || inference.max_new_tokens || 0;
+  if (usage.generated_tokens == null) return t('usage.pending', { max });
+  if (usage.windows_total) {
+    return t('jobs.cardUsage', {
+      generated: usage.generated_tokens,
+      completed: usage.windows_completed,
+      total: usage.windows_total,
+    });
+  }
+  return t('jobs.cardUsageSingle', { generated: usage.generated_tokens });
+}
+
 function sortedVisibleJobs() {
   const query = normalizedJobSearch(jobSearchInput.value);
   const statusFilter = jobStatusFilter.value || 'all';
@@ -876,9 +955,15 @@ function sortedVisibleJobs() {
 }
 
 function renderJobList() {
+  const query = normalizedJobSearch(jobSearchInput.value);
+  const statusFilter = jobStatusFilter.value || 'all';
+  const sortMode = jobSortSelect.value || 'updated_desc';
+  taskControlsEl.classList.toggle(
+    'is-hidden',
+    jobs.length <= 3 && !query && statusFilter === 'all' && sortMode === 'updated_desc'
+  );
   const visibleJobs = sortedVisibleJobs();
-  const filtering = Boolean(normalizedJobSearch(jobSearchInput.value))
-    || (jobStatusFilter.value || 'all') !== 'all';
+  const filtering = Boolean(query) || statusFilter !== 'all';
   jobCountEl.textContent = filtering
     ? tp('jobs.countFiltered', visibleJobs.length, { total: jobs.length })
     : tp('jobs.count', jobs.length);
@@ -897,29 +982,30 @@ function renderJobList() {
     const warning = truncationWarning(job);
     const name = jobDisplayName(job);
     const status = statusLabel(job.status);
-    const created = formatJobTimestamp(job.created_at);
-    const updated = formatJobTimestamp(job.updated_at);
+    const updated = formatJobTimestamp(job.updated_at, false, true);
     const exactCreated = formatJobTimestamp(job.created_at, true);
     const exactUpdated = formatJobTimestamp(job.updated_at, true);
     const duration = formatDuration(jobDurationSeconds(job));
     const timeParts = [];
-    if (created) {
-      timeParts.push(
-        `<span title="${escapeHtml(t('jobs.createdTime', { time: exactCreated }))}">`
-        + `${escapeHtml(t('jobs.createdTime', { time: created }))}</span>`
-      );
-    }
     if (updated) {
       timeParts.push(
         `<span title="${escapeHtml(t('jobs.updatedTime', { time: exactUpdated }))}">`
-        + `${escapeHtml(t('jobs.updatedTime', { time: updated }))}</span>`
+        + `${escapeHtml(t('jobs.updatedShort', { time: updated }))}</span>`
       );
     }
     if (duration) {
       timeParts.push(
-        `<span>${escapeHtml(t('jobs.processingDuration', { duration }))}</span>`
+        `<span title="${escapeHtml(t('jobs.processingDuration', { duration }))}">`
+        + `${escapeHtml(t('jobs.durationShort', { duration }))}</span>`
       );
     }
+    const usageText = compactJobUsage(job);
+    const cardTitle = [
+      name,
+      t('jobs.createdTime', { time: exactCreated }),
+      t('jobs.updatedTime', { time: exactUpdated }),
+      tokenUsageSummary(job),
+    ].filter(Boolean).join('\n');
     const cardLabel = t('jobs.cardLabel', { name, status, percent });
     return `
       <div
@@ -927,14 +1013,14 @@ function renderJobList() {
         data-job-id="${escapeHtml(job.id)}"
         role="button"
         tabindex="0"
-        title="${escapeHtml(name)}"
+        title="${escapeHtml(cardTitle)}"
         aria-label="${escapeHtml(cardLabel)}"
       >
         <div class="task-row">
           <div class="task-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
           <span class="${statusClass(job.status)}">${escapeHtml(status)}</span>
         </div>
-        <div class="task-summary meta">${escapeHtml(tokenUsageSummary(job))}</div>
+        <div class="task-summary meta">${escapeHtml(usageText)}</div>
         ${warning ? `<div class="warning">${escapeHtml(warning)}</div>` : ''}
         ${timeParts.length ? `<div class="task-time meta">${timeParts.join('')}</div>` : ''}
         <div class="task-foot">
@@ -1336,6 +1422,7 @@ function syncPreviewMode(job) {
 
 function updateEditorChrome(job, options = {}) {
   selectedNameEl.textContent = jobDisplayName(job);
+  selectedNameEl.title = job.media_name || '';
   taskStatusEl.textContent = statusLabel(job.status);
   taskStatusEl.className = statusClass(job.status);
   taskUsageEl.textContent = tokenUsageSummary(job);
@@ -2004,6 +2091,8 @@ function validateSegmentRow(tr, index) {
   const invalid = issues.length > 0;
   startInput.setAttribute('aria-label', `${t('segments.start')} ${index + 1}`);
   endInput.setAttribute('aria-label', `${t('segments.end')} ${index + 1}`);
+  startInput.title = formatTimecode(start);
+  endInput.title = formatTimecode(end);
   speakerInput.setAttribute('aria-label', `${t('segments.speaker')} ${index + 1}`);
   textInput.setAttribute('aria-label', `${t('segments.subtitle')} ${index + 1}`);
   tr.classList.toggle('invalid', invalid);
@@ -2071,6 +2160,26 @@ function setEditorStatus(key, params = {}, options = {}) {
     kind: options.kind || '',
   } : null;
   renderEditorStatus();
+}
+
+function updateFindToggleLabel() {
+  if (!toggleFindRowBtn || !editorFindRowEl) return;
+  toggleFindRowBtn.textContent = t(editorFindRowEl.hidden ? 'editor.findToggle' : 'editor.findHide');
+}
+
+function setEditorFindVisible(visible) {
+  if (!editorFindRowEl) return;
+  editorFindRowEl.hidden = !visible;
+  updateFindToggleLabel();
+  if (visible) {
+    subtitleFindInput.focus();
+    subtitleFindInput.select();
+  }
+}
+
+function closeToolbarMore() {
+  const details = startAtPlaybackBtn && startAtPlaybackBtn.closest('details');
+  if (details) details.open = false;
 }
 
 function currentSelectedSegmentIndex() {
@@ -2530,7 +2639,7 @@ function fitVideoStageToMedia() {
   }
   assPlayRes = { x: videoWidth, y: videoHeight };
   const maxWidth = shell.clientWidth || videoWidth;
-  const maxHeight = Math.max(180, Math.floor(window.innerHeight * 0.48));
+  const maxHeight = Math.max(150, Math.floor(window.innerHeight * 0.32));
   const scale = Math.min(maxWidth / videoWidth, maxHeight / videoHeight);
   videoStage.style.width = Math.max(1, Math.floor(videoWidth * scale)) + 'px';
   videoStage.style.height = Math.max(1, Math.floor(videoHeight * scale)) + 'px';
@@ -2855,6 +2964,7 @@ function refreshLocalizedUI() {
   renderImportError();
   renderPreviewError();
   renderTaskNotice();
+  updateFindToggleLabel();
 }
 
 function escapeHtml(value) {
@@ -2868,6 +2978,7 @@ function escapeHtml(value) {
 await initI18n();
 localeSelect.value = getLocale();
 restoreSidebarState();
+applyViewportSidebarPolicy();
 renderJobList();
 setSaveState('saved', 'save.saved');
 renderSelectedFileInfo(fileInput.files[0]);
