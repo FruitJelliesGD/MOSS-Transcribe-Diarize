@@ -183,22 +183,43 @@
               </div>
               <div class="video-shell">
                 <div id="videoStage" class="video-stage">
-                  <video id="preview" controls></video>
+                  <video id="preview" playsinline></video>
                   <div id="subtitleOverlay" class="subtitle-overlay"></div>
                 </div>
+              </div>
+              <div class="preview-controls" role="group" data-i18n-aria-label="preview.controls">
+                <button id="togglePlayback" class="small ghost" type="button" data-i18n="preview.play">播放</button>
+                <button id="seekBack" class="small ghost" type="button" data-i18n="preview.seekBack">后退 5 秒</button>
+                <button id="seekForward" class="small ghost" type="button" data-i18n="preview.seekForward">前进 5 秒</button>
+                <button id="toggleMute" class="small ghost" type="button" data-i18n="preview.mute">静音</button>
+                <span id="previewTime" class="meta preview-time">0:00 / 0:00</span>
+                <label class="preview-rate">
+                  <span data-i18n="preview.speed">倍速</span>
+                  <select id="playbackRate" data-i18n-aria-label="preview.speed">
+                    <option value="0.75">0.75×</option>
+                    <option value="1" selected>1×</option>
+                    <option value="1.25">1.25×</option>
+                    <option value="1.5">1.5×</option>
+                    <option value="2">2×</option>
+                  </select>
+                </label>
+                <button id="toggleFullscreen" class="small ghost" type="button" data-i18n="preview.fullscreen">全屏</button>
               </div>
               <div id="previewError" class="error preview-error is-hidden" role="alert"></div>
             </div>
             <div id="waveformPanel" class="waveform-panel">
               <div class="waveform-head">
-                <span class="meta" data-i18n="waveform.title">音频波形</span>
+                <span class="meta waveform-title" data-i18n="waveform.title">音频波形</span>
+                <span id="waveformTooltip" class="waveform-tooltip is-hidden" role="tooltip"></span>
                 <span id="waveformStatus" class="meta waveform-status" aria-live="polite"></span>
+                <span id="waveformZoom" class="meta waveform-zoom"></span>
+                <span class="meta waveform-hint" data-i18n="waveform.hintShort">滚轮缩放 · 点击跳转</span>
               </div>
               <div
                 id="waveformWrap"
                 class="waveform-wrap"
                 data-i18n-title="waveform.hint"
-                title="点击跳转，悬停查看时间与对应字幕"
+                title="点击跳转，滚轮缩放，双击复位，悬停查看时间与对应字幕"
               >
                 <canvas
                   id="waveformCanvas"
@@ -206,7 +227,6 @@
                   data-i18n-aria-label="waveform.aria"
                   aria-label="音频波形与字幕时间位置"
                 ></canvas>
-                <div id="waveformTooltip" class="waveform-tooltip is-hidden" role="tooltip"></div>
               </div>
             </div>
             <div class="subtitle-editor">

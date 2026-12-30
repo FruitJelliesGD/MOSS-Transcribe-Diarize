@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 
 
-WAVEFORM_BUCKETS = 1600
+WAVEFORM_BUCKETS = 8000
 WAVEFORM_SAMPLE_RATE = 8000
 
 

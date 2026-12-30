@@ -563,6 +563,48 @@
       gap: 8px;
       min-height: 30px;
     }
+    .preview-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+      min-width: 0;
+    }
+    .preview-controls button {
+      min-height: 26px;
+      padding: 3px 7px;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .preview-time {
+      margin-left: 2px;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .preview-rate {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin: 0;
+      color: var(--muted);
+      font-size: 11px;
+      white-space: nowrap;
+    }
+    .preview-rate select {
+      width: auto;
+      min-width: 58px;
+      padding: 3px 5px;
+      font-size: 11px;
+    }
+    .preview-frame:fullscreen {
+      padding: 14px;
+      background: #111;
+      align-content: start;
+    }
+    .preview-frame:fullscreen .video-stage {
+      max-height: calc(100vh - 150px) !important;
+    }
     .preview-error {
       padding: 2px 0;
     }
@@ -574,12 +616,17 @@
     .waveform-head {
       display: flex;
       align-items: center;
-      justify-content: space-between;
+      justify-content: flex-start;
       gap: 8px;
       min-height: 16px;
+      min-width: 0;
+      overflow: hidden;
     }
     .waveform-head .meta { font-size: 11px; }
-    .waveform-status { color: var(--muted); font-size: 11px; }
+    .waveform-title { flex: 0 0 auto; }
+    .waveform-status { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
+    .waveform-zoom { flex: 0 0 auto; color: var(--teal); font-size: 11px; }
+    .waveform-hint { flex: 0 0 auto; margin-left: auto; color: var(--muted); font-size: 11px; }
     .waveform-wrap {
       position: relative;
       height: 58px;
@@ -596,19 +643,14 @@
       height: 100%;
     }
     .waveform-tooltip {
-      position: absolute;
-      z-index: 6;
-      max-width: min(360px, 82%);
-      padding: 4px 7px;
-      border-radius: 5px;
-      background: rgba(29, 31, 34, 0.93);
-      color: #fff;
+      flex: 1 1 auto;
+      min-width: 0;
       font-size: 11px;
-      line-height: 1.35;
-      white-space: normal;
-      overflow-wrap: anywhere;
-      pointer-events: none;
-      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+      line-height: 16px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .video-shell {
       width: 100%;
