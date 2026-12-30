@@ -47,7 +47,14 @@
         <div class="import-panel">
           <h2 id="importTitle" class="view-title" data-i18n="actions.importMedia">导入媒体</h2>
           <label for="file" data-i18n="fields.mediaFile">媒体文件</label>
-          <input id="file" type="file" accept="audio/*,video/*,.mp4,.mov,.mkv,.wav,.mp3,.m4a" />
+          <div id="dropZone" class="drop-zone">
+            <div class="drop-zone-copy">
+              <strong data-i18n="fields.dropPrompt">拖拽媒体文件到此处，或选择文件</strong>
+              <span id="dropHint" data-i18n="fields.dropHint">支持 MP4、MOV、MKV、WAV、MP3、M4A</span>
+            </div>
+            <input id="file" type="file" accept="audio/*,video/*,.mp4,.mov,.mkv,.wav,.mp3,.m4a" aria-describedby="dropHint selectedFileInfo" />
+          </div>
+          <div id="selectedFileInfo" class="file-info" data-i18n="fields.noFile" aria-live="polite">尚未选择文件</div>
           <div id="rerunSource" class="meta" style="margin-top:8px"></div>
           <details class="advanced">
             <summary>
@@ -101,9 +108,10 @@
           <h2 id="processTitle" class="view-title" data-i18n="processing.transcribing">转写中</h2>
           <div id="processName"></div>
           <div id="processMeta" class="meta" style="margin-top:8px"></div>
-          <div class="progress"><div id="processBar" class="bar"></div></div>
+          <div id="processProgress" class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="processBar" class="bar"></div></div>
           <div id="processError" class="error"></div>
           <div class="actions" style="margin-top:14px">
+            <button id="cancelUpload" class="ghost is-hidden" type="button" data-i18n="actions.cancelUpload">取消上传</button>
             <button id="deleteCurrent" data-i18n="actions.deleteJob">删除任务</button>
             <button id="openNew" data-i18n="actions.newJob">新建任务</button>
           </div>

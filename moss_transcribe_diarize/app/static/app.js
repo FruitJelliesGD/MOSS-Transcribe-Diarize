@@ -10,7 +10,10 @@ import {
 const RUNNING_STATES = new Set(['queued', 'loading_model', 'preparing_audio', 'transcribing', 'merging', 'postprocessing', 'rendering']);
 const EDIT_STATES = new Set(['waiting_review', 'rendering', 'done']);
 const TERMINAL_STATES = new Set(['waiting_review', 'done', 'failed', 'cancelled']);
+const REQUEST_TIMEOUT_MS = 30 * 60 * 1000;
 const fileInput = document.querySelector('#file');
+const dropZoneEl = document.querySelector('#dropZone');
+const selectedFileInfoEl = document.querySelector('#selectedFileInfo');
 const importTitleEl = document.querySelector('#importTitle');
 const rerunSourceEl = document.querySelector('#rerunSource');
 const promptInput = document.querySelector('#prompt');
@@ -41,8 +44,10 @@ const importErrorEl = document.querySelector('#importError');
 const processTitleEl = document.querySelector('#processTitle');
 const processNameEl = document.querySelector('#processName');
 const processMetaEl = document.querySelector('#processMeta');
+const processProgressEl = document.querySelector('#processProgress');
 const processBarEl = document.querySelector('#processBar');
 const processErrorEl = document.querySelector('#processError');
+const cancelUploadBtn = document.querySelector('#cancelUpload');
 const selectedNameEl = document.querySelector('#selectedName');
 const taskStatusEl = document.querySelector('#taskStatus');
 const taskUsageEl = document.querySelector('#taskUsage');
@@ -77,8 +82,18 @@ let currentSaveMessageKey = 'save.saved';
 let currentSaveMessageParams = {};
 let importErrorDescriptor = null;
 let taskNoticeDescriptor = null;
+let activeSubmission = null;
 const assFontLineHeightFactor = 1.448;
 const speakerPalette = ['#ffffff', '#ffe75b', '#8ff286', '#ffa7bb', '#ffd700', '#6bb5ff', '#db8eff', '#d8d8d8'];
+
+class SubmissionError extends Error {
+  constructor(fallbackKey, data = null) {
+    super(fallbackKey);
+    this.name = 'SubmissionError';
+    this.fallbackKey = fallbackKey;
+    this.data = data;
+  }
+}
 
 function apiUrl(path) {
   const clean = String(path).replace(/^\/+/, '');
@@ -113,19 +128,22 @@ function renderRuntimeStatus() {
   runtimeEl.className = 'pill ' + (runtimeState === 'available' ? 'ok' : runtimeState === 'checking' ? '' : 'bad');
 }
 
-function setImportError(data, fallbackKey) {
-  importErrorDescriptor = { data, fallbackKey };
+function setImportError(data, fallbackKey, kind = 'error') {
+  importErrorDescriptor = { data, fallbackKey, kind };
   renderImportError();
 }
 
 function clearImportError() {
   importErrorDescriptor = null;
   importErrorEl.textContent = '';
+  importErrorEl.className = 'error';
 }
 
 function renderImportError() {
   if (!importErrorDescriptor) return;
-  importErrorEl.textContent = localizedError(importErrorDescriptor.data, importErrorDescriptor.fallbackKey);
+  const { data, fallbackKey, kind } = importErrorDescriptor;
+  importErrorEl.textContent = localizedError(data, fallbackKey);
+  importErrorEl.className = 'error' + (kind === 'notice' ? ' notice' : '');
 }
 
 function applyInferenceDefaults(defaults) {
@@ -248,47 +266,24 @@ jobListEl.addEventListener('click', async (event) => {
   if (item) await selectJob(item.dataset.jobId);
 });
 
-fileInput.addEventListener('change', () => {
-  if (rerunDraftJob) resetImportMode();
-  const file = fileInput.files[0];
-  if (file) {
-    stopPreviewSync();
-    preview.src = URL.createObjectURL(file);
-    resetVideoStage();
-  }
-});
+fileInput.addEventListener('change', handleFileSelection);
+dropZoneEl.addEventListener('dragenter', handleDropDragEnter);
+dropZoneEl.addEventListener('dragover', handleDropDragOver);
+dropZoneEl.addEventListener('dragleave', handleDropDragLeave);
+dropZoneEl.addEventListener('drop', handleFileDrop);
+cancelUploadBtn.addEventListener('click', cancelActiveUpload);
 
-uploadBtn.addEventListener('click', async () => {
+uploadBtn.addEventListener('click', () => {
+  if (activeSubmission) return;
   if (rerunDraftJob) {
-    await startRerunDraft();
+    runSubmission(startRerunDraft, 'rerun');
     return;
   }
-  const file = fileInput.files[0];
-  if (!file) return;
-  const form = new FormData();
-  form.append('file', file);
-  form.append('prompt', promptInput.value);
-  if (maxNewTokensInput.value) form.append('max_new_tokens', maxNewTokensInput.value);
-  if (maxLenInput.value) form.append('max_len', maxLenInput.value);
-  if (windowSecondsInput.value) form.append('window_seconds', windowSecondsInput.value);
-  if (overlapSecondsInput.value) form.append('overlap_seconds', overlapSecondsInput.value);
-  form.append('decoding', decodingSelect.value);
-  if (temperatureInput.value) form.append('temperature', temperatureInput.value);
-  uploadBtn.disabled = true;
-  advancedDetails.open = false;
-  clearImportError();
-  showProcessingPlaceholder(file.name);
-  const res = await fetch(apiUrl('api/jobs'), { method: 'POST', body: form });
-  const job = await res.json();
-  uploadBtn.disabled = false;
-  if (!res.ok) {
-    setImportError(job, 'errors.uploadFailed');
-    showImportView({ preserveError: true });
+  if (!fileInput.files[0]) {
+    updateUploadButtonState();
     return;
   }
-  currentJob = job;
-  await refreshJobs({ keepSelection: true });
-  await selectJob(job.id);
+  runSubmission(startUploadDraft, 'upload');
 });
 
 saveBtn.addEventListener('click', async () => {
@@ -402,7 +397,7 @@ async function refreshJobs(options = {}) {
       }
     } else {
       currentJob = null;
-      showImportView();
+      showImportView({ clearDraft: true });
     }
   } else if (!options.keepSelection && jobs.length && options.selectLatest) {
     await selectJob(jobs[0].id);
@@ -458,13 +453,18 @@ function renderCurrentJob(job, options = {}) {
 }
 
 function showImportView(options = {}) {
-  if (options.clearDraft !== false) resetImportMode();
+  const clearDraft = options.clearDraft === true;
+  if (clearDraft) {
+    resetImportMode();
+    fileInput.value = '';
+    renderSelectedFileInfo(null);
+  }
   currentJob = null;
   setEditorDirty(false);
-  fileInput.value = '';
   if (!options.preserveError) clearImportError();
   setVisible(importView);
   renderJobList();
+  updateUploadButtonState();
 }
 
 function resetImportMode() {
@@ -475,22 +475,115 @@ function resetImportMode() {
   uploadBtn.textContent = t('actions.startTranscription');
 }
 
-function showProcessingPlaceholder(name) {
+function updateUploadButtonState() {
+  const hasDraft = Boolean(rerunDraftJob || fileInput.files[0]);
+  uploadBtn.disabled = Boolean(activeSubmission) || !hasDraft;
+}
+
+function formatFileSize(bytes) {
+  const size = Number(bytes || 0);
+  if (!Number.isFinite(size) || size <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const unitIndex = Math.min(Math.floor(Math.log(size) / Math.log(1024)), units.length - 1);
+  const value = size / (1024 ** unitIndex);
+  const maximumFractionDigits = unitIndex === 0 ? 0 : value >= 100 ? 0 : 1;
+  const formatted = new Intl.NumberFormat(getLocale(), { maximumFractionDigits }).format(value);
+  return `${formatted} ${units[unitIndex]}`;
+}
+
+function renderSelectedFileInfo(file) {
+  if (!file) {
+    selectedFileInfoEl.textContent = t('fields.noFile');
+    return;
+  }
+  selectedFileInfoEl.textContent = t('fields.fileDetails', {
+    name: file.name || 'input.media',
+    size: formatFileSize(file.size),
+    type: file.type || t('fields.unknownFileType'),
+  });
+}
+
+function handleFileSelection() {
+  if (rerunDraftJob) resetImportMode();
+  const file = fileInput.files[0];
+  renderSelectedFileInfo(file);
+  if (file) {
+    clearImportError();
+    stopPreviewSync();
+    preview.src = URL.createObjectURL(file);
+    resetVideoStage();
+  }
+  updateUploadButtonState();
+}
+
+function canDropMedia() {
+  return !activeSubmission && !rerunDraftJob && !fileInput.disabled;
+}
+
+function handleDropDragEnter(event) {
+  handleDropDragOver(event);
+}
+
+function handleDropDragOver(event) {
+  if (!canDropMedia()) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  dropZoneEl.classList.add('is-dragging');
+}
+
+function handleDropDragLeave(event) {
+  if (event.relatedTarget && dropZoneEl.contains(event.relatedTarget)) return;
+  dropZoneEl.classList.remove('is-dragging');
+}
+
+function handleFileDrop(event) {
+  if (!canDropMedia()) return;
+  event.preventDefault();
+  dropZoneEl.classList.remove('is-dragging');
+  const file = event.dataTransfer && event.dataTransfer.files[0];
+  if (!file) return;
+  try {
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    fileInput.files = transfer.files;
+    handleFileSelection();
+  } catch (err) {
+    setImportError(null, 'errors.fileSelectionFailed');
+  }
+}
+
+function showProcessingPlaceholder(name, kind) {
   currentJob = null;
   processTitleEl.textContent = t('processing.creating');
   processNameEl.textContent = name;
-  processMetaEl.textContent = t('processing.preparing');
-  processBarEl.style.width = '2%';
+  processMetaEl.textContent = kind === 'upload'
+    ? t('processing.uploadProgress', { percent: 0 })
+    : t('processing.startingRerun');
+  setProcessProgress(0);
   processErrorEl.textContent = '';
+  cancelUploadBtn.classList.toggle('is-hidden', kind !== 'upload');
+  cancelUploadBtn.disabled = kind !== 'upload';
+  deleteCurrentBtn.classList.add('is-hidden');
+  openNewBtn.classList.add('is-hidden');
   setVisible(processingView);
+}
+
+function setProcessProgress(percent) {
+  const value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+  processBarEl.style.width = `${value}%`;
+  processProgressEl.setAttribute('aria-valuenow', String(value));
 }
 
 function showProcessing(job) {
   processTitleEl.textContent = t(job.status === 'failed' ? 'processing.failed' : 'processing.transcribing');
   processNameEl.textContent = job.media_name || 'input.media';
   processMetaEl.textContent = jobSummary(job);
-  processBarEl.style.width = `${Math.round((job.progress || 0) * 100)}%`;
+  setProcessProgress((job.progress || 0) * 100);
   processErrorEl.textContent = job.error || truncationWarning(job);
+  cancelUploadBtn.classList.add('is-hidden');
+  cancelUploadBtn.disabled = true;
+  deleteCurrentBtn.classList.remove('is-hidden');
+  openNewBtn.classList.remove('is-hidden');
   deleteCurrentBtn.disabled = RUNNING_STATES.has(job.status);
   setVisible(processingView);
 }
@@ -587,13 +680,214 @@ function showRerunDraft(job) {
   updateDecodingControls();
   advancedDetails.open = true;
   uploadBtn.textContent = t('actions.startRerun');
+  renderSelectedFileInfo(null);
   clearImportError();
   setVisible(importView);
   renderJobList();
+  updateUploadButtonState();
+}
+
+function submissionFallbackKey(kind) {
+  return kind === 'upload' ? 'errors.uploadFailed' : 'errors.rerunFailed';
+}
+
+function makeAbortError() {
+  const error = new Error('Submission aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function beginSubmission(kind, name) {
+  const submission = {
+    kind,
+    cancelled: false,
+    committing: false,
+    xhr: null,
+    progressPercent: 0,
+  };
+  activeSubmission = submission;
+  newTaskBtn.disabled = true;
+  uploadBtn.disabled = true;
+  clearImportError();
+  showProcessingPlaceholder(name, kind);
+  return submission;
+}
+
+function restoreSubmissionControls() {
+  newTaskBtn.disabled = false;
+  cancelUploadBtn.disabled = true;
+  cancelUploadBtn.classList.add('is-hidden');
+  updateUploadButtonState();
+}
+
+function finishSubmissionSuccess(submission) {
+  if (activeSubmission !== submission) return;
+  activeSubmission = null;
+  restoreSubmissionControls();
+}
+
+function finishSubmissionFailure(submission, error, kind) {
+  if (activeSubmission !== submission) return;
+  activeSubmission = null;
+  const cancelled = submission.cancelled || (error && error.name === 'AbortError');
+  if (cancelled && kind === 'upload') {
+    setImportError(null, 'notice.uploadCancelled', 'notice');
+  } else {
+    setImportError(
+      error && error.data ? error.data : null,
+      error && error.fallbackKey ? error.fallbackKey : submissionFallbackKey(kind)
+    );
+  }
+  showImportView({ clearDraft: false, preserveError: true });
+  restoreSubmissionControls();
+}
+
+function runSubmission(starter, kind) {
+  void starter().catch((error) => {
+    const submission = activeSubmission;
+    if (submission && submission.kind === kind) {
+      finishSubmissionFailure(submission, error, kind);
+      return;
+    }
+    setImportError(
+      error && error.data ? error.data : null,
+      error && error.fallbackKey ? error.fallbackKey : submissionFallbackKey(kind)
+    );
+    showImportView({ clearDraft: false, preserveError: true });
+    restoreSubmissionControls();
+  });
+}
+
+function cancelActiveUpload() {
+  const submission = activeSubmission;
+  if (!submission || submission.kind !== 'upload' || submission.committing) return;
+  submission.cancelled = true;
+  cancelUploadBtn.disabled = true;
+  const xhr = submission.xhr;
+  if (!xhr || xhr.readyState === XMLHttpRequest.DONE) {
+    finishSubmissionFailure(submission, makeAbortError(), 'upload');
+    return;
+  }
+  xhr.abort();
+}
+
+function updateUploadProgress(submission, fraction) {
+  if (activeSubmission !== submission || submission.kind !== 'upload') return;
+  const percent = Math.max(0, Math.min(100, fraction * 100));
+  submission.progressPercent = percent;
+  processMetaEl.textContent = t('processing.uploadProgress', { percent: Math.round(percent) });
+  setProcessProgress(percent);
+}
+
+function requestJsonWithXhr(options) {
+  return new Promise((resolve, reject) => {
+    const { submission, fallbackKey } = options;
+    const xhr = new XMLHttpRequest();
+    submission.xhr = xhr;
+    xhr.open(options.method || 'POST', options.url);
+    xhr.timeout = REQUEST_TIMEOUT_MS;
+    for (const [name, value] of Object.entries(options.headers || {})) {
+      xhr.setRequestHeader(name, value);
+    }
+
+    if (options.onUploadProgress) {
+      xhr.upload.addEventListener('progress', (event) => {
+        if (!event.lengthComputable || event.total <= 0) return;
+        options.onUploadProgress(event.loaded / event.total);
+      });
+      xhr.upload.addEventListener('load', () => options.onUploadProgress(1));
+    }
+
+    xhr.addEventListener('load', () => {
+      let data = null;
+      if (xhr.responseText) {
+        try {
+          data = JSON.parse(xhr.responseText);
+        } catch (err) {
+          const key = xhr.status >= 200 && xhr.status < 300
+            ? 'errors.invalidResponse'
+            : fallbackKey;
+          reject(new SubmissionError(key));
+          return;
+        }
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new SubmissionError(fallbackKey, data));
+        return;
+      }
+      if (!data || typeof data !== 'object' || Array.isArray(data) || !data.id) {
+        reject(new SubmissionError('errors.invalidResponse'));
+        return;
+      }
+      resolve(data);
+    });
+    xhr.addEventListener('abort', () => reject(makeAbortError()));
+    xhr.addEventListener('error', () => reject(new SubmissionError('errors.connectionFailed')));
+    xhr.addEventListener('timeout', () => reject(new SubmissionError('errors.requestTimedOut')));
+
+    try {
+      xhr.send(options.body);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function collectUploadForm(file) {
+  const form = new FormData();
+  form.append('file', file);
+  form.append('prompt', promptInput.value);
+  if (maxNewTokensInput.value) form.append('max_new_tokens', maxNewTokensInput.value);
+  if (maxLenInput.value) form.append('max_len', maxLenInput.value);
+  if (windowSecondsInput.value) form.append('window_seconds', windowSecondsInput.value);
+  if (overlapSecondsInput.value) form.append('overlap_seconds', overlapSecondsInput.value);
+  form.append('decoding', decodingSelect.value);
+  if (temperatureInput.value) form.append('temperature', temperatureInput.value);
+  return form;
+}
+
+async function enterCreatedJob(job) {
+  currentJob = job;
+  jobs = [job, ...jobs.filter((item) => item.id !== job.id)];
+  renderJobList();
+  if (EDIT_STATES.has(job.status)) await showEditor(job);
+  else showProcessing(job);
+  resetImportMode();
+  fileInput.value = '';
+  renderSelectedFileInfo(null);
+  ensurePolling();
+  void refreshJobs({ keepSelection: true }).catch(() => {});
+}
+
+async function startUploadDraft() {
+  if (activeSubmission) return;
+  const file = fileInput.files[0];
+  if (!file) return;
+  const form = collectUploadForm(file);
+  const submission = beginSubmission('upload', file.name);
+  let failure = null;
+  try {
+    const job = await requestJsonWithXhr({
+      url: apiUrl('api/jobs'),
+      body: form,
+      submission,
+      fallbackKey: 'errors.uploadFailed',
+      onUploadProgress: (fraction) => updateUploadProgress(submission, fraction),
+    });
+    if (activeSubmission !== submission || submission.cancelled) throw makeAbortError();
+    submission.committing = true;
+    cancelUploadBtn.disabled = true;
+    await enterCreatedJob(job);
+  } catch (error) {
+    failure = error;
+  } finally {
+    if (failure) finishSubmissionFailure(submission, failure, 'upload');
+    else finishSubmissionSuccess(submission);
+  }
 }
 
 async function startRerunDraft() {
-  if (!rerunDraftJob) return;
+  if (activeSubmission || !rerunDraftJob) return;
   const source = rerunDraftJob;
   const payload = {
     prompt: promptInput.value,
@@ -604,26 +898,25 @@ async function startRerunDraft() {
     decoding: decodingSelect.value,
   };
   if (temperatureInput.value) payload.temperature = Number(temperatureInput.value);
-  uploadBtn.disabled = true;
-  advancedDetails.open = false;
-  clearImportError();
-  showProcessingPlaceholder(source.media_name || 'input.media');
-  const res = await fetch(apiUrl(`api/jobs/${source.id}/rerun`), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  const data = await res.json();
-  uploadBtn.disabled = false;
-  if (!res.ok) {
-    setImportError(data, 'errors.rerunFailed');
-    showImportView({ clearDraft: false, preserveError: true });
-    return;
+  const submission = beginSubmission('rerun', source.media_name || 'input.media');
+  let failure = null;
+  try {
+    const job = await requestJsonWithXhr({
+      url: apiUrl(`api/jobs/${source.id}/rerun`),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      submission,
+      fallbackKey: 'errors.rerunFailed',
+    });
+    if (activeSubmission !== submission) throw makeAbortError();
+    submission.committing = true;
+    await enterCreatedJob(job);
+  } catch (error) {
+    failure = error;
+  } finally {
+    if (failure) finishSubmissionFailure(submission, failure, 'rerun');
+    else finishSubmissionSuccess(submission);
   }
-  resetImportMode();
-  currentJob = data;
-  await refreshJobs({ keepSelection: true });
-  await selectJob(data.id);
 }
 
 function setVisible(view) {
@@ -646,7 +939,7 @@ async function deleteJob(jobId) {
     tbody.innerHTML = '';
     downloads.innerHTML = '';
     setEditorDirty(false);
-    showImportView();
+    showImportView({ clearDraft: true });
   }
   await refreshJobs({ keepSelection: true });
 }
@@ -1106,6 +1399,8 @@ function refreshLocalizedUI() {
     importTitleEl.textContent = t('actions.importMedia');
     uploadBtn.textContent = t('actions.startTranscription');
   }
+  renderSelectedFileInfo(fileInput.files[0]);
+  updateUploadButtonState();
 
   if (currentJob) {
     if (EDIT_STATES.has(currentJob.status)) {
@@ -1117,7 +1412,13 @@ function refreshLocalizedUI() {
     }
   } else if (!processingView.classList.contains('is-hidden') && processNameEl.textContent) {
     processTitleEl.textContent = t('processing.creating');
-    processMetaEl.textContent = t('processing.preparing');
+    if (activeSubmission && activeSubmission.kind === 'upload') {
+      processMetaEl.textContent = t('processing.uploadProgress', {
+        percent: Math.round(activeSubmission.progressPercent),
+      });
+    } else {
+      processMetaEl.textContent = t('processing.startingRerun');
+    }
   }
   renderImportError();
   renderTaskNotice();
@@ -1136,5 +1437,7 @@ localeSelect.value = getLocale();
 restoreSidebarState();
 renderJobList();
 setSaveState('saved', 'save.saved');
+renderSelectedFileInfo(fileInput.files[0]);
+updateUploadButtonState();
 refreshRuntime();
 refreshJobs({ selectLatest: true });
