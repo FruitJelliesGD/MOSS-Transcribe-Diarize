@@ -278,6 +278,13 @@ function isAudioOnlyJob(job) {
   return !!match && AUDIO_ONLY_EXTENSIONS.has(match[1].toLowerCase());
 }
 
+function jobMediaKind(job) {
+  const name = String((job && (job.media_name || job.input_path)) || '').split(/[?#]/, 1)[0];
+  const match = name.match(/\.([A-Za-z0-9]+)$/);
+  if (!match) return '';
+  return AUDIO_ONLY_EXTENSIONS.has(match[1].toLowerCase()) ? 'audio' : 'video';
+}
+
 function updateBurnAction(job = currentJob) {
   const rendering = !!job && job.status === 'rendering';
   const audioOnly = isAudioOnlyJob(job);
@@ -948,6 +955,21 @@ function formatDuration(seconds) {
     : hours;
 }
 
+function formatCompactDuration(seconds) {
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value < 0) return '';
+  if (value < 1) return t('duration.underSecond');
+  if (value < 60) return `${Math.round(value)}${t('duration.secondsShort')}`;
+  const total = Math.round(value);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const remainingSeconds = total % 60;
+  if (hours > 0) {
+    return `${hours}${t('duration.hoursShort')}${minutes ? `${minutes}${t('duration.minutesShort')}` : ''}`;
+  }
+  return `${minutes}${t('duration.minutesShort')}${remainingSeconds ? `${remainingSeconds}${t('duration.secondsShort')}` : ''}`;
+}
+
 function jobDurationSeconds(job) {
   const usage = job && job.usage ? job.usage : {};
   const elapsed = usage.elapsed_sec == null ? job && job.elapsed_sec : usage.elapsed_sec;
@@ -963,21 +985,6 @@ function jobDurationSeconds(job) {
 function jobProgressPercent(job) {
   const value = Number(job && job.progress);
   return Math.round(Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0)) * 100);
-}
-
-function compactJobUsage(job) {
-  const usage = job.usage || {};
-  const inference = job.inference || {};
-  const max = usage.max_new_tokens || inference.max_new_tokens || 0;
-  if (usage.generated_tokens == null) return t('usage.pending', { max });
-  if (usage.windows_total) {
-    return t('jobs.cardUsage', {
-      generated: usage.generated_tokens,
-      completed: usage.windows_completed,
-      total: usage.windows_total,
-    });
-  }
-  return t('jobs.cardUsageSingle', { generated: usage.generated_tokens });
 }
 
 function sortedVisibleJobs() {
@@ -1031,35 +1038,40 @@ function renderJobList() {
   jobListEl.innerHTML = visibleJobs.map((job) => {
     const active = currentJob && currentJob.id === job.id ? ' active' : '';
     const canDelete = !RUNNING_STATES.has(job.status);
-    const percent = jobProgressPercent(job);
     const warning = truncationWarning(job);
     const name = jobDisplayName(job);
     const status = statusLabel(job.status);
+    const kind = jobMediaKind(job);
+    const kindLabel = kind === 'audio'
+      ? t('jobs.kindAudio')
+      : kind === 'video'
+        ? t('jobs.kindVideo')
+        : '';
     const updated = formatJobTimestamp(job.updated_at, false, true);
     const exactCreated = formatJobTimestamp(job.created_at, true);
     const exactUpdated = formatJobTimestamp(job.updated_at, true);
-    const duration = formatDuration(jobDurationSeconds(job));
-    const timeParts = [];
+    const durationSeconds = jobDurationSeconds(job);
+    const duration = formatCompactDuration(durationSeconds);
+    const fullDuration = formatDuration(durationSeconds);
+    const metaParts = [];
+    if (kindLabel) {
+      metaParts.push(`<span class="task-kind">${escapeHtml(kindLabel)}</span>`);
+    }
     if (updated) {
-      timeParts.push(
-        `<span title="${escapeHtml(t('jobs.updatedTime', { time: exactUpdated }))}">`
-        + `${escapeHtml(t('jobs.updatedShort', { time: updated }))}</span>`
-      );
+      metaParts.push(`<span>${escapeHtml(t('jobs.updatedShort', { time: updated }))}</span>`);
     }
     if (duration) {
-      timeParts.push(
-        `<span title="${escapeHtml(t('jobs.processingDuration', { duration }))}">`
-        + `${escapeHtml(t('jobs.durationShort', { duration }))}</span>`
-      );
+      metaParts.push(`<span>${escapeHtml(t('jobs.durationShort', { duration }))}</span>`);
     }
-    const usageText = compactJobUsage(job);
     const cardTitle = [
       name,
       t('jobs.createdTime', { time: exactCreated }),
       t('jobs.updatedTime', { time: exactUpdated }),
+      fullDuration ? t('jobs.processingDuration', { duration: fullDuration }) : '',
       tokenUsageSummary(job),
+      job.error ? localizedJobError(job.error) : '',
     ].filter(Boolean).join('\n');
-    const cardLabel = t('jobs.cardLabel', { name, status, percent });
+    const cardLabel = t('jobs.cardLabel', { name, status });
     return `
       <div
         class="task-item${active}"
@@ -1073,22 +1085,9 @@ function renderJobList() {
           <div class="task-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
           <span class="${statusClass(job.status)}">${escapeHtml(status)}</span>
         </div>
-        <div class="task-summary meta">${escapeHtml(usageText)}</div>
         ${warning ? `<div class="warning">${escapeHtml(warning)}</div>` : ''}
-        ${timeParts.length ? `<div class="task-time meta">${timeParts.join('')}</div>` : ''}
-        <div class="task-foot">
-          <div class="task-progress-wrap">
-            <div
-              class="progress task-progress"
-              role="progressbar"
-              aria-valuemin="0"
-              aria-valuemax="100"
-              aria-valuenow="${percent}"
-            ><div class="bar" style="width:${percent}%"></div></div>
-            <span class="meta">${percent}%</span>
-          </div>
-          ${canDelete ? `<button class="small ghost" data-delete-id="${escapeHtml(job.id)}">${escapeHtml(t('actions.deleteJob'))}</button>` : ''}
-        </div>
+        ${metaParts.length ? `<div class="task-time meta">${metaParts.join('')}</div>` : ''}
+        ${canDelete ? `<div class="task-foot"><button class="small ghost" data-delete-id="${escapeHtml(job.id)}">${escapeHtml(t('actions.deleteJob'))}</button></div>` : ''}
       </div>`;
   }).join('');
 }
@@ -3425,7 +3424,9 @@ function truncationWarning(job) {
 }
 
 function statusClass(status) {
-  return 'pill ' + (status === 'failed' ? 'bad' : status === 'done' ? 'ok' : '');
+  const running = RUNNING_STATES.has(status) ? ' running' : '';
+  const tone = status === 'failed' ? ' bad' : status === 'done' ? ' ok' : '';
+  return `pill${running}${tone}`;
 }
 
 function statusLabel(status) {
