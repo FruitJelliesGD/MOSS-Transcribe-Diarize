@@ -1084,10 +1084,10 @@ function renderJobList() {
         <div class="task-row">
           <div class="task-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
           <span class="${statusClass(job.status)}">${escapeHtml(status)}</span>
+          ${canDelete ? `<button class="task-delete" type="button" data-delete-id="${escapeHtml(job.id)}" aria-label="${escapeHtml(t('actions.deleteJob'))}">&times;</button>` : ''}
         </div>
         ${warning ? `<div class="warning">${escapeHtml(warning)}</div>` : ''}
         ${metaParts.length ? `<div class="task-time meta">${metaParts.join('')}</div>` : ''}
-        ${canDelete ? `<div class="task-foot"><button class="small ghost" data-delete-id="${escapeHtml(job.id)}">${escapeHtml(t('actions.deleteJob'))}</button></div>` : ''}
       </div>`;
   }).join('');
 }
