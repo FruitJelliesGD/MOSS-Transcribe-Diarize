@@ -26,6 +26,7 @@ from moss_transcribe_diarize.longform import LongformOptions, LongformTranscribe
 
 from .ffmpeg import burn_ass_subtitles, detect_ffmpeg, has_video_stream, probe_video_size
 from .model_runner import ModelRunner
+from .waveform import WAVEFORM_BUCKETS, compute_waveform
 
 
 TERMINAL_STATES = {"waiting_review", "done", "failed", "cancelled"}
@@ -229,6 +230,7 @@ class JobManager:
         self._pending_job_cleanups: set[Path] = set()
         self._queue: queue.Queue[str] = queue.Queue()
         self._render_lock = threading.Lock()
+        self._waveform_lock = threading.Lock()
         self._progress_save_times: dict[str, float] = {}
         self._load_existing_jobs()
         self._worker = threading.Thread(target=self._worker_loop, name="mtd-job-worker", daemon=True)
@@ -480,6 +482,44 @@ class JobManager:
 
     def download_filename(self, job_id: str, kind: str) -> str:
         return self.get_job(job_id).download_filename(kind)
+
+    def waveform(self, job_id: str) -> dict[str, Any]:
+        job = self.get_job(job_id)
+        input_path = Path(job.input_path)
+        if not input_path.exists():
+            raise JobManagerError("media_missing", "Media file is missing.")
+        job_dir = self._validated_job_dir(job.job_dir)
+        if job_dir is None:
+            raise JobManagerError("waveform_unavailable", "Could not generate the audio waveform.")
+        cache_path = job_dir / "waveform.json"
+        with self._waveform_lock:
+            if cache_path.exists():
+                try:
+                    data = json.loads(cache_path.read_text(encoding="utf-8"))
+                    if (
+                        data.get("version") == 1
+                        and data.get("buckets") == WAVEFORM_BUCKETS
+                        and len(data.get("peaks") or []) == WAVEFORM_BUCKETS
+                    ):
+                        return data
+                except (OSError, ValueError, TypeError):
+                    pass
+            try:
+                data = compute_waveform(input_path)
+            except Exception as exc:
+                raise JobManagerError(
+                    "waveform_unavailable",
+                    "Could not generate the audio waveform.",
+                ) from exc
+            data["version"] = 1
+            try:
+                cache_path.write_text(
+                    json.dumps(data, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            return data
 
     def _worker_loop(self) -> None:
         while True:

@@ -189,6 +189,26 @@
               </div>
               <div id="previewError" class="error preview-error is-hidden" role="alert"></div>
             </div>
+            <div id="waveformPanel" class="waveform-panel">
+              <div class="waveform-head">
+                <span class="meta" data-i18n="waveform.title">音频波形</span>
+                <span id="waveformStatus" class="meta waveform-status" aria-live="polite"></span>
+              </div>
+              <div
+                id="waveformWrap"
+                class="waveform-wrap"
+                data-i18n-title="waveform.hint"
+                title="点击跳转，悬停查看时间与对应字幕"
+              >
+                <canvas
+                  id="waveformCanvas"
+                  role="img"
+                  data-i18n-aria-label="waveform.aria"
+                  aria-label="音频波形与字幕时间位置"
+                ></canvas>
+                <div id="waveformTooltip" class="waveform-tooltip is-hidden" role="tooltip"></div>
+              </div>
+            </div>
             <div class="subtitle-editor">
               <div
                 id="subtitleEditorToolbar"

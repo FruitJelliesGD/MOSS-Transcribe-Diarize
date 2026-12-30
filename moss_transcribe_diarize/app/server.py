@@ -26,6 +26,7 @@ ERROR_STATUS_CODES = {
     "invalid_temperature": 400,
     "ffmpeg_unavailable": 503,
     "subtitles_unavailable": 503,
+    "waveform_unavailable": 422,
     "no_video_stream": 422,
     "file_not_ready": 404,
 }
@@ -270,6 +271,13 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return FileResponse(path, filename=manager.download_filename(job_id, kind))
+
+    @app.get("/api/jobs/{job_id}/waveform")
+    def waveform(job_id: str):
+        try:
+            return manager.waveform(job_id)
+        except JobManagerError as exc:
+            return manager_error_response(exc)
 
     @app.get("/api/jobs/{job_id}/output")
     def output(job_id: str):

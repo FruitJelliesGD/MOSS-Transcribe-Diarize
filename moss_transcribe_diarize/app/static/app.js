@@ -97,6 +97,10 @@ const subtitleOverlay = document.querySelector('#subtitleOverlay');
 const previewToolbarEl = document.querySelector('#previewToolbar');
 const previewModeToggleEl = document.querySelector('#previewModeToggle');
 const previewErrorEl = document.querySelector('#previewError');
+const waveformWrapEl = document.querySelector('#waveformWrap');
+const waveformCanvasEl = document.querySelector('#waveformCanvas');
+const waveformStatusEl = document.querySelector('#waveformStatus');
+const waveformTooltipEl = document.querySelector('#waveformTooltip');
 const downloads = document.querySelector('#downloads');
 const localeSelect = document.querySelector('#localeSelect');
 let jobs = [];
@@ -137,6 +141,14 @@ let searchCursor = null;
 let editorStatusDescriptor = null;
 let editingTableRenderInProgress = false;
 const jobTimeFormatterCache = new Map();
+const waveformCache = new Map();
+let waveformData = null;
+let waveformJobId = null;
+let waveformRequestSequence = 0;
+let waveformBaseCanvas = null;
+let waveformBaseDirty = true;
+let waveformHoverRatio = null;
+let waveformStatusKey = '';
 
 class SubmissionError extends Error {
   constructor(fallbackKey, data = null) {
@@ -646,6 +658,7 @@ preview.addEventListener('ended', () => {
   syncActiveSegment();
 });
 preview.addEventListener('loadedmetadata', () => {
+  waveformBaseDirty = true;
   fitVideoStageToMedia();
   syncActiveSegment();
 });
@@ -658,6 +671,9 @@ previewModeToggleEl.addEventListener('click', () => {
   if (!currentJob || !hasRenderedOutput(currentJob)) return;
   setPreviewElement(currentJob, !previewViewingOutput, { preserveTime: true });
 });
+waveformWrapEl.addEventListener('mousemove', handleWaveformHover);
+waveformWrapEl.addEventListener('mouseleave', handleWaveformLeave);
+waveformWrapEl.addEventListener('click', handleWaveformClick);
 window.addEventListener('resize', () => {
   applyViewportSidebarPolicy();
   scheduleLayoutFit();
@@ -676,6 +692,7 @@ tbody.addEventListener('input', (event) => {
     resizeSegmentTextarea(event.target, tr && tr.classList.contains('active'));
   }
   if (event.target.classList.contains('start') || event.target.classList.contains('end')) {
+    waveformBaseDirty = true;
     validateEditorSegments();
     syncActiveSegment(undefined, true);
   }
@@ -1338,6 +1355,7 @@ async function showEditor(job, options = {}) {
   updateEditorChrome(job);
   setVisible(workbench);
   renderDownloads(job.status);
+  void loadWaveform(job);
   if (!options.skipSegments) await loadSegments(job.id);
   fitVideoStageToMedia();
 }
@@ -1770,6 +1788,7 @@ async function deleteJob(jobId) {
   if (!window.confirm(t(messageKey, { name }))) return;
   const res = await fetch(apiUrl(`api/jobs/${jobId}`), { method: 'DELETE' });
   if (!res.ok) return;
+  waveformCache.delete(jobId);
   if (currentJob && currentJob.id === jobId) {
     currentJob = null;
     stopPreviewSync();
@@ -1781,6 +1800,12 @@ async function deleteJob(jobId) {
     previewToolbarEl.classList.add('is-hidden');
     previewModeToggleEl.classList.add('is-hidden');
     clearPreviewError();
+    waveformRequestSequence += 1;
+    waveformData = null;
+    waveformJobId = null;
+    waveformHoverRatio = null;
+    waveformTooltipEl.classList.add('is-hidden');
+    setWaveformStatusKey('');
     tbody.innerHTML = '';
     downloads.innerHTML = '';
     setEditorDirty(false);
@@ -1973,6 +1998,7 @@ function speakerDisplayName(speaker) {
 }
 
 function renderSegments(segments, options = {}) {
+  waveformBaseDirty = true;
   editingTableRenderInProgress = true;
   try {
     tbody.innerHTML = '';
@@ -2064,6 +2090,258 @@ function formatTimecode(value) {
     return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${millisecondText}`;
   }
   return `${String(totalMinutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${millisecondText}`;
+}
+
+const waveformTickSteps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400];
+
+function currentWaveformData() {
+  return waveformData && currentJob && waveformJobId === currentJob.id ? waveformData : null;
+}
+
+function mediaDurationSeconds() {
+  const data = currentWaveformData();
+  const waveformDuration = data ? Number(data.duration) : 0;
+  if (Number.isFinite(waveformDuration) && waveformDuration > 0) return waveformDuration;
+  const mediaDuration = Number(preview.duration);
+  return Number.isFinite(mediaDuration) && mediaDuration > 0 ? mediaDuration : 0;
+}
+
+function formatClock(value) {
+  if (!Number.isFinite(value) || value < 0) return '0:00';
+  const totalSeconds = Math.floor(value);
+  const seconds = totalSeconds % 60;
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const hours = Math.floor(totalSeconds / 3600);
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  }
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+}
+
+function waveformTickStep(duration) {
+  return waveformTickSteps.find((step) => duration / step <= 6) || waveformTickSteps[waveformTickSteps.length - 1];
+}
+
+function setWaveformStatusKey(key) {
+  waveformStatusKey = key || '';
+  waveformStatusEl.textContent = waveformStatusKey ? t(waveformStatusKey) : '';
+  waveformBaseDirty = true;
+}
+
+async function loadWaveform(job) {
+  if (!job || !job.id) return;
+  const jobId = job.id;
+  if (waveformJobId === jobId && waveformData) return;
+  const sequence = ++waveformRequestSequence;
+  waveformJobId = jobId;
+  waveformHoverRatio = null;
+  waveformTooltipEl.classList.add('is-hidden');
+  const cached = waveformCache.get(jobId);
+  if (cached) {
+    waveformData = cached;
+    setWaveformStatusKey('');
+    drawWaveform();
+    return;
+  }
+  waveformData = null;
+  setWaveformStatusKey('waveform.loading');
+  drawWaveform();
+  try {
+    const res = await fetch(apiUrl(`api/jobs/${jobId}/waveform`), { cache: 'no-store' });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (err) {}
+    if (!res.ok || !data || !Array.isArray(data.peaks) || !data.peaks.length) {
+      throw new Error('waveform unavailable');
+    }
+    if (sequence !== waveformRequestSequence) return;
+    waveformCache.set(jobId, data);
+    if (!currentJob || currentJob.id !== jobId) return;
+    waveformData = data;
+    setWaveformStatusKey('');
+    drawWaveform();
+  } catch (err) {
+    if (sequence !== waveformRequestSequence) return;
+    if (!currentJob || currentJob.id !== jobId) return;
+    waveformData = null;
+    setWaveformStatusKey('waveform.unavailable');
+    drawWaveform();
+  }
+}
+
+function drawWaveformBase(canvas, width, height, dpr) {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = '#fffdfa';
+  ctx.fillRect(0, 0, width, height);
+  const data = currentWaveformData();
+  const duration = mediaDurationSeconds();
+  const top = 14;
+  const bottom = Math.max(top + 12, height - 16);
+  const mid = (top + bottom) / 2;
+  const half = Math.max(4, (bottom - top) / 2);
+  if (duration > 0) {
+    const step = waveformTickStep(duration);
+    ctx.strokeStyle = 'rgba(216, 211, 199, 0.7)';
+    ctx.lineWidth = 1;
+    ctx.fillStyle = '#8a857d';
+    ctx.font = '10px Inter, system-ui, sans-serif';
+    ctx.textBaseline = 'top';
+    for (let tick = 0; tick <= duration + step * 0.25; tick += step) {
+      const x = Math.max(0, Math.min(width, (tick / duration) * width));
+      ctx.beginPath();
+      ctx.moveTo(x, 11);
+      ctx.lineTo(x, height - 2);
+      ctx.stroke();
+      ctx.textAlign = x < 20 ? 'left' : x > width - 20 ? 'right' : 'center';
+      ctx.fillText(formatClock(tick), Math.max(2, Math.min(width - 2, x)), 0);
+    }
+  }
+  if (data && Array.isArray(data.peaks) && data.peaks.length && duration > 0) {
+    const peaks = data.peaks;
+    ctx.fillStyle = 'rgba(0, 125, 119, 0.38)';
+    for (let x = 0; x < width; x += 1) {
+      const first = Math.min(peaks.length - 1, Math.floor((x / width) * peaks.length));
+      const last = Math.min(peaks.length, Math.max(first + 1, Math.floor(((x + 1) / width) * peaks.length)));
+      let amplitude = 0;
+      for (let index = first; index < last; index += 1) {
+        const value = Number(peaks[index]) || 0;
+        if (value > amplitude) amplitude = value;
+      }
+      if (amplitude <= 0.005) continue;
+      const bar = Math.max(1, amplitude * half);
+      ctx.fillRect(x, mid - bar, 1, bar * 2);
+    }
+    const segments = collectSegments();
+    const activeSet = new Set(activeSegmentIndexesAt(Number(preview.currentTime || 0), segments));
+    const laneY = height - 13;
+    const laneHeight = 8;
+    for (const [index, segment] of segments.entries()) {
+      const start = Number(segment.start);
+      const end = Number(segment.end);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+      const x0 = Math.max(0, Math.min(width, (start / duration) * width));
+      const x1 = Math.max(0, Math.min(width, (end / duration) * width));
+      if (x1 <= 0 || x0 >= width) continue;
+      ctx.fillStyle = activeSet.has(index)
+        ? '#007d77'
+        : index % 2
+          ? 'rgba(0, 125, 119, 0.28)'
+          : 'rgba(189, 138, 22, 0.32)';
+      ctx.fillRect(Math.floor(x0), laneY, Math.max(1, Math.ceil(x1 - x0)), laneHeight);
+    }
+  } else if (waveformStatusKey) {
+    ctx.fillStyle = '#8a857d';
+    ctx.font = '11px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(t(waveformStatusKey), width / 2, height / 2);
+  }
+}
+
+function drawWaveform() {
+  if (!waveformWrapEl || !waveformCanvasEl) return;
+  const width = waveformWrapEl.clientWidth;
+  const height = waveformWrapEl.clientHeight;
+  if (width <= 0 || height <= 0) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pixelWidth = Math.round(width * dpr);
+  const pixelHeight = Math.round(height * dpr);
+  if (waveformCanvasEl.width !== pixelWidth || waveformCanvasEl.height !== pixelHeight) {
+    waveformCanvasEl.width = pixelWidth;
+    waveformCanvasEl.height = pixelHeight;
+    waveformBaseDirty = true;
+  }
+  if (
+    waveformBaseDirty
+    || !waveformBaseCanvas
+    || waveformBaseCanvas.width !== pixelWidth
+    || waveformBaseCanvas.height !== pixelHeight
+  ) {
+    if (!waveformBaseCanvas) waveformBaseCanvas = document.createElement('canvas');
+    waveformBaseCanvas.width = pixelWidth;
+    waveformBaseCanvas.height = pixelHeight;
+    drawWaveformBase(waveformBaseCanvas, width, height, dpr);
+    waveformBaseDirty = false;
+  }
+  const ctx = waveformCanvasEl.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+  ctx.drawImage(waveformBaseCanvas, 0, 0);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const duration = mediaDurationSeconds();
+  if (duration > 0) {
+    const currentTime = Math.max(0, Math.min(duration, Number(preview.currentTime || 0)));
+    const x = (currentTime / duration) * width;
+    ctx.strokeStyle = '#c94b35';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x, 10);
+    ctx.lineTo(x, height - 2);
+    ctx.stroke();
+  }
+  if (waveformHoverRatio != null) {
+    const x = waveformHoverRatio * width;
+    ctx.strokeStyle = 'rgba(29, 31, 34, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x, 10);
+    ctx.lineTo(x, height - 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+}
+
+function waveformTimeAtEvent(event) {
+  const rect = waveformWrapEl.getBoundingClientRect();
+  if (rect.width <= 0) return null;
+  const duration = mediaDurationSeconds();
+  if (duration <= 0) return null;
+  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+  return { ratio, time: ratio * duration, rect };
+}
+
+function handleWaveformHover(event) {
+  const info = waveformTimeAtEvent(event);
+  if (!info) return;
+  waveformHoverRatio = info.ratio;
+  const active = collectSegments().find((segment) => segmentContainsTime(segment, info.time));
+  let text = formatTimecode(info.time);
+  if (active) {
+    const speaker = active.speaker ? `${speakerDisplayName(active.speaker)}: ` : '';
+    const sentence = String(active.text || '').replace(/\s+/g, ' ').trim();
+    if (sentence) {
+      text += ` · ${speaker}${sentence.length > 90 ? sentence.slice(0, 90) + '…' : sentence}`;
+    }
+  }
+  waveformTooltipEl.textContent = text;
+  waveformTooltipEl.classList.remove('is-hidden');
+  const tipWidth = waveformTooltipEl.offsetWidth || 140;
+  const left = Math.max(4, Math.min(info.rect.width - tipWidth - 4, info.ratio * info.rect.width - tipWidth / 2));
+  waveformTooltipEl.style.left = left + 'px';
+  waveformTooltipEl.style.top = '4px';
+  drawWaveform();
+}
+
+function handleWaveformLeave() {
+  waveformHoverRatio = null;
+  waveformTooltipEl.classList.add('is-hidden');
+  drawWaveform();
+}
+
+function handleWaveformClick(event) {
+  const info = waveformTimeAtEvent(event);
+  if (!info) return;
+  try {
+    preview.currentTime = info.time;
+  } catch (err) {}
+  syncActiveSegment(info.time, true);
+  drawWaveform();
 }
 
 function validateSegmentRow(tr, index) {
@@ -2635,16 +2913,18 @@ function fitVideoStageToMedia() {
   if (!shell || videoWidth <= 0 || videoHeight <= 0) {
     resetVideoStage();
     updateSubtitlePreview();
+    drawWaveform();
     return;
   }
   assPlayRes = { x: videoWidth, y: videoHeight };
   const maxWidth = shell.clientWidth || videoWidth;
-  const maxHeight = Math.max(150, Math.floor(window.innerHeight * 0.32));
+  const maxHeight = Math.max(140, Math.floor(window.innerHeight * 0.28));
   const scale = Math.min(maxWidth / videoWidth, maxHeight / videoHeight);
   videoStage.style.width = Math.max(1, Math.floor(videoWidth * scale)) + 'px';
   videoStage.style.height = Math.max(1, Math.floor(videoHeight * scale)) + 'px';
   videoStage.style.aspectRatio = videoWidth + ' / ' + videoHeight;
   updateSubtitlePreview();
+  drawWaveform();
 }
 
 function assScriptScale() {
@@ -2693,6 +2973,7 @@ function syncActiveSegment(timeOverride, forceRender = false) {
   const index = activeIndexes.length ? activeIndexes[0] : -1;
   const activeSetChanged = setActiveSegment(index, true, activeIndexes);
   if (activeSetChanged || forceRender) updateSubtitlePreview(segments, activeIndexes);
+  drawWaveform();
 }
 
 function setActiveSegment(index, shouldScroll, activeIndexes) {
@@ -2712,6 +2993,8 @@ function setActiveSegment(index, shouldScroll, activeIndexes) {
     if (active && shouldScroll && followPlaybackToggle.checked) scrollSegmentRowIntoView(tr);
   }
   updateSegmentActionControls();
+  waveformBaseDirty = true;
+  drawWaveform();
   return true;
 }
 
@@ -2965,6 +3248,9 @@ function refreshLocalizedUI() {
   renderPreviewError();
   renderTaskNotice();
   updateFindToggleLabel();
+  if (waveformStatusKey) waveformStatusEl.textContent = t(waveformStatusKey);
+  waveformBaseDirty = true;
+  drawWaveform();
 }
 
 function escapeHtml(value) {
