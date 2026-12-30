@@ -8,6 +8,8 @@ import wave
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+
 
 SAMPLING_RATE = 16_000
 """Canonical format used by the model: signed 16-bit mono PCM at 16 kHz."""
@@ -218,3 +220,38 @@ def has_audio_signal(
                 if math.sqrt(mean_square) >= threshold_value:
                     return True
     return False
+
+
+def read_audio_range(
+    source: str | Path,
+    start_frame: int,
+    end_frame: int,
+    *,
+    max_frames: int | None = None,
+) -> np.ndarray:
+    """Read one bounded range of canonical audio into a float32 mono array.
+
+    The range is clipped to the spool bounds. ``max_frames`` keeps the peak
+    memory of a single read bounded even for a very long speaker turn.
+    """
+
+    source = Path(source)
+    with wave.open(str(source), "rb") as reader:
+        if reader.getnchannels() != 1 or reader.getsampwidth() != 2:
+            raise AudioSpoolError("Audio range reading expects canonical 16-bit mono audio.")
+        rate = reader.getframerate()
+        total = reader.getnframes()
+        start_frame = max(0, min(int(start_frame), total))
+        end_frame = max(start_frame, min(int(end_frame), total))
+        if max_frames is not None and max_frames > 0:
+            end_frame = min(end_frame, start_frame + int(max_frames))
+        if end_frame <= start_frame:
+            return np.empty(0, dtype=np.float32)
+        reader.setpos(start_frame)
+        data = reader.readframes(end_frame - start_frame)
+    usable = len(data) - (len(data) % 2)
+    if usable <= 0:
+        return np.empty(0, dtype=np.float32)
+    samples = np.frombuffer(data[:usable], dtype="<i2").astype(np.float32)
+    samples /= np.float32(32768.0)
+    return samples

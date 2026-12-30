@@ -82,6 +82,10 @@ class TranscriptionResult:
     windows_completed: int | None = None
     attempts: int | None = None
     retries: int | None = None
+    speakers_before_reid: int | None = None
+    speakers_after_reid: int | None = None
+    speaker_voiceprints: int | None = None
+    speaker_voiceprints_skipped: int | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -100,6 +104,10 @@ class TranscriptionResult:
             "windows_completed": self.windows_completed,
             "attempts": self.attempts,
             "retries": self.retries,
+            "speakers_before_reid": self.speakers_before_reid,
+            "speakers_after_reid": self.speakers_after_reid,
+            "speaker_voiceprints": self.speaker_voiceprints,
+            "speaker_voiceprints_skipped": self.speaker_voiceprints_skipped,
         }
 
 

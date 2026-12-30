@@ -64,6 +64,12 @@ class JobRecord:
     attempts: int | None = None
     retries: int | None = None
     truncated: bool = False
+    speaker_reid: bool = True
+    speaker_reid_threshold: float | None = None
+    speakers_before_reid: int | None = None
+    speakers_after_reid: int | None = None
+    speaker_voiceprints: int | None = None
+    speaker_voiceprints_skipped: int | None = None
 
     @property
     def raw_transcript_path(self) -> Path:
@@ -99,6 +105,8 @@ class JobRecord:
             "temperature": self.temperature,
             "window_seconds": self.window_seconds,
             "overlap_seconds": self.overlap_seconds,
+            "speaker_reid": self.speaker_reid,
+            "speaker_reid_threshold": self.speaker_reid_threshold,
         }
         data["usage"] = {
             "prompt_tokens": self.prompt_len,
@@ -111,6 +119,10 @@ class JobRecord:
             "attempts": self.attempts,
             "retries": self.retries,
             "elapsed_sec": self.elapsed_sec,
+            "speakers_before_reid": self.speakers_before_reid,
+            "speakers_after_reid": self.speakers_after_reid,
+            "speaker_voiceprints": self.speaker_voiceprints,
+            "speaker_voiceprints_skipped": self.speaker_voiceprints_skipped,
         }
         data["files"] = {
             "raw_transcript": str(self.raw_transcript_path),
@@ -133,6 +145,10 @@ class JobRecord:
         temperature = data.get("temperature", inference.get("temperature"))
         window_seconds = data.get("window_seconds", inference.get("window_seconds"))
         overlap_seconds = data.get("overlap_seconds", inference.get("overlap_seconds"))
+        speaker_reid = data.get("speaker_reid", inference.get("speaker_reid"))
+        speaker_reid_threshold = data.get(
+            "speaker_reid_threshold", inference.get("speaker_reid_threshold")
+        )
         return cls(
             id=str(data["id"]),
             status=str(data.get("status") or "failed"),
@@ -160,6 +176,16 @@ class JobRecord:
             attempts=data.get("attempts"),
             retries=data.get("retries"),
             truncated=bool(data.get("truncated", False)),
+            speaker_reid=True if speaker_reid is None else bool(speaker_reid),
+            speaker_reid_threshold=(
+                None
+                if speaker_reid_threshold is None
+                else float(speaker_reid_threshold)
+            ),
+            speakers_before_reid=data.get("speakers_before_reid"),
+            speakers_after_reid=data.get("speakers_after_reid"),
+            speaker_voiceprints=data.get("speaker_voiceprints"),
+            speaker_voiceprints_skipped=data.get("speaker_voiceprints_skipped"),
         )
 
 
@@ -176,6 +202,8 @@ class JobManager:
         temperature: float | None = None,
         window_seconds: float = 180.0,
         overlap_seconds: float = 30.0,
+        speaker_reid: bool = True,
+        speaker_reid_threshold: float | None = None,
     ):
         self.runs_dir = Path(runs_dir)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
@@ -187,6 +215,8 @@ class JobManager:
         self.temperature = temperature
         self.window_seconds = float(window_seconds)
         self.overlap_seconds = float(overlap_seconds)
+        self.speaker_reid = bool(speaker_reid)
+        self.speaker_reid_threshold = speaker_reid_threshold
         self._jobs: dict[str, JobRecord] = {}
         self._queue: queue.Queue[str] = queue.Queue()
         self._render_lock = threading.Lock()
@@ -207,6 +237,8 @@ class JobManager:
         temperature: float | None = None,
         window_seconds: float | None = None,
         overlap_seconds: float | None = None,
+        speaker_reid: bool | None = None,
+        speaker_reid_threshold: float | None = None,
     ) -> JobRecord:
         options = self._resolve_inference_options(
             prompt=prompt,
@@ -216,6 +248,8 @@ class JobManager:
             temperature=temperature,
             window_seconds=window_seconds,
             overlap_seconds=overlap_seconds,
+            speaker_reid=speaker_reid,
+            speaker_reid_threshold=speaker_reid_threshold,
         )
         job_id = uuid.uuid4().hex[:12]
         source_path = Path(source_path)
@@ -239,6 +273,8 @@ class JobManager:
             model=self.model_runner.model_path,
             window_seconds=options["window_seconds"],
             overlap_seconds=options["overlap_seconds"],
+            speaker_reid=options["speaker_reid"],
+            speaker_reid_threshold=options["speaker_reid_threshold"],
         )
         self._jobs[job.id] = job
         self._save_job(job)
@@ -256,6 +292,8 @@ class JobManager:
         temperature: float | None = None,
         window_seconds: float | None = None,
         overlap_seconds: float | None = None,
+        speaker_reid: bool | None = None,
+        speaker_reid_threshold: float | None = None,
     ) -> tuple[JobRecord, Path]:
         options = self._resolve_inference_options(
             prompt=prompt,
@@ -265,6 +303,8 @@ class JobManager:
             temperature=temperature,
             window_seconds=window_seconds,
             overlap_seconds=overlap_seconds,
+            speaker_reid=speaker_reid,
+            speaker_reid_threshold=speaker_reid_threshold,
         )
         job_id = uuid.uuid4().hex[:12]
         suffix = Path(filename).suffix or ".media"
@@ -286,6 +326,8 @@ class JobManager:
             model=self.model_runner.model_path,
             window_seconds=options["window_seconds"],
             overlap_seconds=options["overlap_seconds"],
+            speaker_reid=options["speaker_reid"],
+            speaker_reid_threshold=options["speaker_reid_threshold"],
         )
         self._jobs[job.id] = job
         self._save_job(job)
@@ -305,6 +347,8 @@ class JobManager:
         temperature: float | None = None,
         window_seconds: float | None = None,
         overlap_seconds: float | None = None,
+        speaker_reid: bool | None = None,
+        speaker_reid_threshold: float | None = None,
     ) -> JobRecord:
         source = self.get_job(job_id)
         input_path = Path(source.input_path)
@@ -320,6 +364,12 @@ class JobManager:
             temperature=source.temperature if temperature is None else temperature,
             window_seconds=source.window_seconds if window_seconds is None else window_seconds,
             overlap_seconds=source.overlap_seconds if overlap_seconds is None else overlap_seconds,
+            speaker_reid=source.speaker_reid if speaker_reid is None else speaker_reid,
+            speaker_reid_threshold=(
+                source.speaker_reid_threshold
+                if speaker_reid_threshold is None
+                else speaker_reid_threshold
+            ),
         )
 
     def list_jobs(self) -> list[JobRecord]:
@@ -333,7 +383,7 @@ class JobManager:
 
     def delete_job(self, job_id: str) -> None:
         job = self.get_job(job_id)
-        if job.status in {"queued", "loading_model", "preparing_audio", "transcribing", "merging", "postprocessing", "rendering"}:
+        if job.status in {"queued", "loading_model", "preparing_audio", "transcribing", "reidentifying", "merging", "postprocessing", "rendering"}:
             raise JobManagerError("job_running", "Cannot delete a job while it is running.")
         self._jobs.pop(job_id, None)
         shutil.rmtree(job.job_dir, ignore_errors=True)
@@ -414,7 +464,7 @@ class JobManager:
                 # trust a stored path to choose where state is written or which
                 # temporary directories are cleaned.
                 job.job_dir = str(path.parent)
-                if job.status in {"queued", "loading_model", "preparing_audio", "transcribing", "merging", "postprocessing", "rendering"}:
+                if job.status in {"queued", "loading_model", "preparing_audio", "transcribing", "reidentifying", "merging", "postprocessing", "rendering"}:
                     job.status = "failed"
                     job.progress = 1.0
                     job.error = "Interrupted by previous server shutdown."
@@ -442,6 +492,8 @@ class JobManager:
                     window_seconds=job.window_seconds,
                     overlap_seconds=job.overlap_seconds,
                     max_new_tokens=job.max_new_tokens,
+                    speaker_reid=job.speaker_reid,
+                    speaker_reid_threshold=job.speaker_reid_threshold,
                 ),
                 workspace=job.job_dir,
             )
@@ -459,6 +511,12 @@ class JobManager:
             job.attempts = result.attempts
             job.retries = result.retries
             job.truncated = result.finish_reason == "length"
+            job.speakers_before_reid = getattr(result, "speakers_before_reid", None)
+            job.speakers_after_reid = getattr(result, "speakers_after_reid", None)
+            job.speaker_voiceprints = getattr(result, "speaker_voiceprints", None)
+            job.speaker_voiceprints_skipped = getattr(
+                result, "speaker_voiceprints_skipped", None
+            )
             self._set_status(job, "postprocessing", 0.88, error=None)
             job.raw_transcript_path.write_text(result.text, encoding="utf-8")
             segments = subtitle_segments_from_transcript(result.text, postprocess=False)
@@ -530,6 +588,8 @@ class JobManager:
         temperature: float | None,
         window_seconds: float | None = None,
         overlap_seconds: float | None = None,
+        speaker_reid: bool | None = None,
+        speaker_reid_threshold: float | None = None,
     ) -> dict[str, Any]:
         prompt_value = self.prompt if prompt is None or not prompt.strip() else prompt
         max_length_value = self.max_length if max_length is None else int(max_length)
@@ -565,6 +625,20 @@ class JobManager:
                 "overlap_seconds must be non-negative and no more than half of window_seconds.",
             )
 
+        speaker_reid_value = self.speaker_reid if speaker_reid is None else bool(speaker_reid)
+        if speaker_reid_threshold is None:
+            speaker_reid_threshold_value = self.speaker_reid_threshold
+        else:
+            speaker_reid_threshold_value = float(speaker_reid_threshold)
+        if speaker_reid_threshold_value is not None:
+            if not math.isfinite(speaker_reid_threshold_value) or not (
+                0.0 < speaker_reid_threshold_value < 1.0
+            ):
+                raise JobManagerError(
+                    "invalid_speaker_reid_threshold",
+                    "speaker_reid_threshold must be between 0 and 1.",
+                )
+
         return {
             "prompt": prompt_value,
             "max_length": max_length_value,
@@ -573,6 +647,8 @@ class JobManager:
             "temperature": temperature_value,
             "window_seconds": window_seconds_value,
             "overlap_seconds": overlap_seconds_value,
+            "speaker_reid": speaker_reid_value,
+            "speaker_reid_threshold": speaker_reid_threshold_value,
         }
 
     def _touch(self, job: JobRecord, *, error: str | None = None, save: bool = True) -> None:

@@ -22,6 +22,7 @@ ERROR_STATUS_CODES = {
     "invalid_max_new_tokens": 400,
     "invalid_window_seconds": 400,
     "invalid_overlap_seconds": 400,
+    "invalid_speaker_reid_threshold": 400,
     "invalid_temperature": 400,
     "ffmpeg_unavailable": 503,
     "subtitles_unavailable": 503,
@@ -47,6 +48,8 @@ def create_app(
     vllm_timeout: float = 600.0,
     window_seconds: float = 180.0,
     overlap_seconds: float = 30.0,
+    speaker_reid: bool = True,
+    speaker_reid_threshold: float | None = None,
 ):
     try:
         from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -82,6 +85,8 @@ def create_app(
         temperature=temperature,
         window_seconds=window_seconds,
         overlap_seconds=overlap_seconds,
+        speaker_reid=speaker_reid,
+        speaker_reid_threshold=speaker_reid_threshold,
     )
     app.state.manager = manager
 
@@ -112,6 +117,8 @@ def create_app(
                 "temperature": manager.temperature,
                 "window_seconds": manager.window_seconds,
                 "overlap_seconds": manager.overlap_seconds,
+                "speaker_reid": manager.speaker_reid,
+                "speaker_reid_threshold": manager.speaker_reid_threshold,
             },
         }
 
@@ -129,6 +136,8 @@ def create_app(
         temperature: float | None = Form(None),
         window_seconds: float | None = Form(None),
         overlap_seconds: float | None = Form(None),
+        speaker_reid: bool | None = Form(None),
+        speaker_reid_threshold: float | None = Form(None),
     ):
         try:
             job, input_path = manager.create_job_for_upload(
@@ -140,6 +149,8 @@ def create_app(
                 temperature=temperature,
                 window_seconds=window_seconds,
                 overlap_seconds=overlap_seconds,
+                speaker_reid=speaker_reid,
+                speaker_reid_threshold=speaker_reid_threshold,
             )
         except JobManagerError as exc:
             return manager_error_response(exc)
@@ -190,6 +201,8 @@ def create_app(
                 temperature=payload.get("temperature"),
                 window_seconds=payload.get("window_seconds"),
                 overlap_seconds=payload.get("overlap_seconds"),
+                speaker_reid=payload.get("speaker_reid"),
+                speaker_reid_threshold=payload.get("speaker_reid_threshold"),
             )
             return job.to_dict()
         except JobManagerError as exc:

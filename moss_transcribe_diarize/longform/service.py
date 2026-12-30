@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import tempfile
 import time
 import math
@@ -10,7 +11,15 @@ from moss_transcribe_diarize.inference_utils import DEFAULT_PROMPT
 from moss_transcribe_diarize.transcript_parser import TranscriptSegment, TranscriptStreamParser
 
 from .audio import SAMPLING_RATE, copy_audio_range, decode_audio_to_wav, has_audio_signal
-from .merge import WindowTranscript, assemble_window_transcripts, transcript_text
+from .merge import (
+    WindowTranscript,
+    assemble_window_transcripts_detailed,
+    transcript_text,
+)
+from .speaker_reid import SpeakerReidConfig, SpeakerReidentifier, VoiceEmbedder
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class LongformError(RuntimeError):
@@ -22,6 +31,8 @@ class LongformOptions:
     window_seconds: float = 180.0
     overlap_seconds: float = 30.0
     max_new_tokens: int = 4096
+    speaker_reid: bool = True
+    speaker_reid_threshold: float | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.window_seconds) or self.window_seconds <= 0:
@@ -34,6 +45,11 @@ class LongformOptions:
             raise ValueError("overlap_seconds must be non-negative and no more than half of window_seconds.")
         if self.max_new_tokens <= 0:
             raise ValueError("max_new_tokens must be greater than zero.")
+        if self.speaker_reid_threshold is not None:
+            if not math.isfinite(self.speaker_reid_threshold) or not (
+                0.0 < self.speaker_reid_threshold < 1.0
+            ):
+                raise ValueError("speaker_reid_threshold must be between 0 and 1.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,10 +100,12 @@ class LongformTranscriber:
         *,
         options: LongformOptions | None = None,
         workspace: str | Path | None = None,
+        speaker_embedder: VoiceEmbedder | None = None,
     ):
         self.runner = runner
         self.options = options or LongformOptions()
         self.workspace = str(workspace) if workspace is not None else None
+        self.speaker_embedder = speaker_embedder
 
     def transcribe(
         self,
@@ -110,6 +128,14 @@ class LongformTranscriber:
         covered: list[tuple[float, float]] = []
         all_attempt_tokens = 0
         maximum_progress = 0.0
+        reidentifier: SpeakerReidentifier | None = None
+        if options.speaker_reid:
+            reidentifier = SpeakerReidentifier(
+                self.speaker_embedder,
+                SpeakerReidConfig(
+                    similarity_threshold=options.speaker_reid_threshold
+                ),
+            )
 
         def report(status: str, progress: float, tokens: int | None = None) -> None:
             nonlocal maximum_progress
@@ -142,6 +168,7 @@ class LongformTranscriber:
 
             def invoke(window: _Window, attempt: int) -> _Outcome | list[_Outcome]:
                 nonlocal attempts, prompt_tokens, generated_tokens, all_attempt_tokens
+                nonlocal reidentifier
                 window_start = window.start_frame / float(rate)
                 window_end = window.end_frame / float(rate)
                 audio_path = work_path / f"window-{window.start_frame}-{window.end_frame}-{attempt}.wav"
@@ -198,6 +225,36 @@ class LongformTranscriber:
                     if attempt == 0:
                         return invoke(window, 1)
                     raise
+                if reidentifier is not None and segments:
+                    # This window's recognition succeeded. Automatically extract
+                    # its local speakers' voiceprints and refresh the
+                    # cross-window re-identification before moving on.
+                    report(
+                        "reidentifying",
+                        0.05
+                        + 0.77
+                        * min(1.0, completed_seconds() / max(total_seconds, 1e-9)),
+                    )
+                    try:
+                        reidentifier.register_window(
+                            (window.start_frame, window.end_frame),
+                            segments,
+                            spool.path,
+                            window_start=window_start,
+                        )
+                    except Exception:
+                        # Acoustic re-identification is an enhancement over the
+                        # existing overlap merge. Keep the completed transcript
+                        # instead of failing the job if voiceprint analysis
+                        # cannot run on this media.
+                        LOGGER.warning(
+                            "Speaker re-identification failed for window %s..%s; "
+                            "continuing without acoustic speaker merging.",
+                            window.start_frame,
+                            window.end_frame,
+                            exc_info=True,
+                        )
+                        reidentifier = None
                 covered.append((window_start, window_end))
                 report(
                     "transcribing",
@@ -215,9 +272,15 @@ class LongformTranscriber:
                     outcomes.append(value)
 
             outcomes.sort(key=lambda item: (item.window.start_frame, item.window.end_frame))
+            reid_stats = reidentifier.stats() if reidentifier is not None else None
+            if reidentifier is not None:
+                report("reidentifying", 0.82)
             report("merging", 0.81)
             if len(outcomes) == 1 and outcomes[0].window.start_frame == 0 and outcomes[0].window.end_frame == total_frames:
                 original = outcomes[0].result
+                distinct_speakers = len(
+                    {segment.speaker for segment in (outcomes[0].segments or ())}
+                )
                 return replace(
                     original,
                     elapsed_sec=time.time() - started,
@@ -226,6 +289,10 @@ class LongformTranscriber:
                     windows_completed=1,
                     attempts=attempts,
                     retries=max(0, attempts - 1),
+                    speakers_before_reid=distinct_speakers,
+                    speakers_after_reid=distinct_speakers,
+                    speaker_voiceprints=reid_stats.voiceprints if reid_stats else 0,
+                    speaker_voiceprints_skipped=reid_stats.skipped if reid_stats else 0,
                 )
 
             transcripts = [
@@ -238,7 +305,20 @@ class LongformTranscriber:
                 )
                 for index, outcome in enumerate(outcomes)
             ]
-            merged = assemble_window_transcripts(transcripts)
+            speaker_aliases: dict[tuple[int, str], int] = {}
+            if reidentifier is not None:
+                key_to_index = {
+                    (outcome.window.start_frame, outcome.window.end_frame): index
+                    for index, outcome in enumerate(outcomes)
+                }
+                for (window_key, local_speaker), cluster in reidentifier.aliases().items():
+                    index = key_to_index.get(window_key)
+                    if index is not None:
+                        speaker_aliases[(index, local_speaker)] = cluster
+            merged_result = assemble_window_transcripts_detailed(
+                transcripts, speaker_aliases=speaker_aliases
+            )
+            merged = merged_result.segments
             template = outcomes[0].result
             report("merging", 0.82)
             return replace(
@@ -253,6 +333,10 @@ class LongformTranscriber:
                 windows_completed=len(outcomes),
                 attempts=attempts,
                 retries=max(0, attempts - len(outcomes)),
+                speakers_before_reid=merged_result.stats.speakers_before_reid,
+                speakers_after_reid=merged_result.stats.speakers_after_reid,
+                speaker_voiceprints=reid_stats.voiceprints if reid_stats else 0,
+                speaker_voiceprints_skipped=reid_stats.skipped if reid_stats else 0,
             )
 
     def _plan(self, total: int, window: int, overlap: int) -> list[_Window]:

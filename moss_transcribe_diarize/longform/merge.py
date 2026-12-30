@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 import re
 from collections import Counter
+from typing import Any, Mapping
 
 from moss_transcribe_diarize.transcript_parser import TranscriptSegment
 
@@ -19,6 +20,22 @@ class WindowTranscript:
     segments: tuple[TranscriptSegment, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class MergeStats:
+    """Speaker counts around the acoustic re-identification branch."""
+
+    speakers_before_reid: int = 0
+    speakers_after_reid: int = 0
+    reid_links_applied: int = 0
+    reid_links_rejected: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class MergeResult:
+    segments: list[TranscriptSegment]
+    stats: MergeStats
+
+
 @dataclass(slots=True)
 class _Candidate:
     cid: int
@@ -27,6 +44,7 @@ class _Candidate:
     end: float
     speaker: int
     text: str
+    origin: int = 0
     selected: bool = False
 
     @property
@@ -356,15 +374,107 @@ def _trim_duplicate_prefix(previous: TranscriptSegment, current: TranscriptSegme
     )
 
 
-def assemble_window_transcripts(windows: list[WindowTranscript]) -> list[TranscriptSegment]:
+def _apply_speaker_aliases(
+    mapped: list[list[tuple[TranscriptSegment, int]]],
+    windows: list[WindowTranscript],
+    speaker_aliases: Mapping[tuple[Any, str], Any] | None,
+) -> tuple[dict[int, int], int, int]:
+    """Fold re-identification aliases into the overlap-aligned identities.
+
+    Aliases are defined per window-local speaker. A union is rejected when the
+    two identity groups contain different local speakers from the same window:
+    the diarizer already separated those voices, and re-identification must
+    never collapse them.
+    """
+
+    local_to_global: dict[tuple[Any, str], int] = {}
+    global_windows: dict[int, dict[int, str]] = {}
+    for window, items in zip(windows, mapped):
+        for segment, speaker in items:
+            local_to_global[(window.index, segment.speaker)] = speaker
+            global_windows.setdefault(speaker, {})[window.index] = segment.speaker
+    canonical = {speaker: speaker for speaker in global_windows}
+    if not speaker_aliases:
+        return canonical, 0, 0
+
+    groups: dict[Any, set[int]] = {}
+    for key, alias in speaker_aliases.items():
+        speaker = local_to_global.get(key)
+        if speaker is not None:
+            groups.setdefault(alias, set()).add(speaker)
+
+    parent = {speaker: speaker for speaker in global_windows}
+    members = {speaker: dict(global_windows[speaker]) for speaker in global_windows}
+    sizes = {speaker: len(items) for speaker, items in members.items()}
+
+    def find(speaker: int) -> int:
+        root = speaker
+        while parent[root] != root:
+            root = parent[root]
+        while parent[speaker] != speaker:
+            parent[speaker], speaker = root, parent[speaker]
+        return root
+
+    applied = 0
+    rejected = 0
+    for alias in sorted(groups, key=repr):
+        members_in_group = sorted(
+            groups[alias], key=lambda item: (min(members[find(item)]), item)
+        )
+        base: int | None = None
+        for speaker in members_in_group:
+            root = find(speaker)
+            if base is None:
+                base = root
+                continue
+            base_root = find(base)
+            if root == base_root:
+                continue
+            if any(window in members[root] for window in members[base_root]):
+                rejected += 1
+                continue
+            if sizes[base_root] < sizes[root]:
+                base_root, root = root, base_root
+            parent[root] = base_root
+            members[base_root].update(members[root])
+            del members[root]
+            sizes[base_root] += sizes[root]
+            del sizes[root]
+            base = base_root
+            applied += 1
+    canonical = {speaker: find(speaker) for speaker in global_windows}
+    return canonical, applied, rejected
+
+
+def assemble_window_transcripts(
+    windows: list[WindowTranscript],
+    *,
+    speaker_aliases: Mapping[tuple[Any, str], Any] | None = None,
+) -> list[TranscriptSegment]:
     """Merge locally labelled window transcripts into one global timeline."""
+
+    return assemble_window_transcripts_detailed(
+        windows, speaker_aliases=speaker_aliases
+    ).segments
+
+
+def assemble_window_transcripts_detailed(
+    windows: list[WindowTranscript],
+    *,
+    speaker_aliases: Mapping[tuple[Any, str], Any] | None = None,
+) -> MergeResult:
+    """Merge window transcripts and report the re-identification effect."""
 
     windows = sorted(windows, key=lambda item: (item.start, item.end, item.index))
     if not windows:
-        return []
+        return MergeResult(segments=[], stats=MergeStats())
     mapped = _assign_global_speakers(windows)
+    canonical, links_applied, links_rejected = _apply_speaker_aliases(
+        mapped, windows, speaker_aliases
+    )
     candidates: list[_Candidate] = []
     for window, items in zip(windows, mapped):
+        origins = {segment.speaker: speaker for segment, speaker in items}
         for segment, speaker in items:
             start = max(window.start, min(window.end, segment.start + window.start))
             end = max(start, min(window.end, segment.end + window.start))
@@ -376,8 +486,9 @@ def assemble_window_transcripts(windows: list[WindowTranscript]) -> list[Transcr
                     window=window,
                     start=start,
                     end=end,
-                    speaker=speaker,
+                    speaker=canonical.get(speaker, speaker),
                     text=segment.text,
+                    origin=origins.get(segment.speaker, speaker),
                 )
             )
 
@@ -387,7 +498,7 @@ def assemble_window_transcripts(windows: list[WindowTranscript]) -> list[Transcr
         core_start, core_end = core_by_index[candidate.window.index]
         candidate.selected = core_start <= candidate.midpoint < core_end
 
-    result: list[tuple[int, TranscriptSegment, int]] = []
+    result: list[tuple[int, TranscriptSegment, int, int]] = []
     for group in _group_candidates(candidates):
         owned = [candidate for candidate in group if candidate.selected]
         if not owned:
@@ -414,13 +525,15 @@ def assemble_window_transcripts(windows: list[WindowTranscript]) -> list[Transcr
                 speaker,
                 TranscriptSegment(start=start, end=end, speaker=str(speaker), text=text.strip()),
                 source_window,
+                owned[0].origin,
             )
         )
 
+    speakers_before = len({item[3] for item in result})
     # Remap internal identities to stable public Sxx ids by first appearance.
     result.sort(key=lambda item: (item[1].start, item[1].end, item[0], item[1].text))
-    stitched: list[tuple[int, TranscriptSegment, int]] = []
-    for speaker, segment, source_window in result:
+    stitched: list[tuple[int, TranscriptSegment, int, int]] = []
+    for speaker, segment, source_window, origin in result:
         if (
             stitched
             and stitched[-1][2] != source_window
@@ -431,11 +544,11 @@ def assemble_window_transcripts(windows: list[WindowTranscript]) -> list[Transcr
             if trimmed is None:
                 continue
             segment = trimmed
-        stitched.append((speaker, segment, source_window))
+        stitched.append((speaker, segment, source_window, origin))
 
     labels: dict[int, str] = {}
     output: list[TranscriptSegment] = []
-    for speaker, segment, _source_window in stitched:
+    for speaker, segment, _source_window, _origin in stitched:
         if not segment.text:
             continue
         labels.setdefault(speaker, f"S{len(labels) + 1:02d}")
@@ -447,7 +560,15 @@ def assemble_window_transcripts(windows: list[WindowTranscript]) -> list[Transcr
                 text=segment.text,
             )
         )
-    return output
+    return MergeResult(
+        segments=output,
+        stats=MergeStats(
+            speakers_before_reid=speakers_before,
+            speakers_after_reid=len(labels),
+            reid_links_applied=links_applied,
+            reid_links_rejected=links_rejected,
+        ),
+    )
 
 
 def transcript_text(segments: list[TranscriptSegment]) -> str:

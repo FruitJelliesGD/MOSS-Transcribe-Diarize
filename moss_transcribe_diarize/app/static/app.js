@@ -7,7 +7,7 @@ import {
   tp,
 } from './i18n.js';
 
-const RUNNING_STATES = new Set(['queued', 'loading_model', 'preparing_audio', 'transcribing', 'merging', 'postprocessing', 'rendering']);
+const RUNNING_STATES = new Set(['queued', 'loading_model', 'preparing_audio', 'transcribing', 'reidentifying', 'merging', 'postprocessing', 'rendering']);
 const EDIT_STATES = new Set(['waiting_review', 'rendering', 'done']);
 const TERMINAL_STATES = new Set(['waiting_review', 'done', 'failed', 'cancelled']);
 const fileInput = document.querySelector('#file');
@@ -1060,19 +1060,33 @@ function tokenUsageSummary(job) {
   const usage = job.usage || {};
   const inference = job.inference || {};
   const maxNewTokens = usage.max_new_tokens || inference.max_new_tokens || 0;
-  if (usage.generated_tokens == null) return t('usage.pending', { max: maxNewTokens });
-  const prompt = usage.prompt_tokens == null ? '' : t('usage.prompt', { prompt: usage.prompt_tokens });
-  if (usage.windows_total) {
-    return t('usage.windows', {
-      generated: usage.generated_tokens,
-      total: usage.windows_total,
-      completed: usage.windows_completed,
-      attempts: usage.attempts || usage.windows_completed,
-      prompt,
+  let summary;
+  if (usage.generated_tokens == null) {
+    summary = t('usage.pending', { max: maxNewTokens });
+  } else {
+    const prompt = usage.prompt_tokens == null ? '' : t('usage.prompt', { prompt: usage.prompt_tokens });
+    if (usage.windows_total) {
+      summary = t('usage.windows', {
+        generated: usage.generated_tokens,
+        total: usage.windows_total,
+        completed: usage.windows_completed,
+        attempts: usage.attempts || usage.windows_completed,
+        prompt,
+      });
+    } else if (usage.windows_total == null && inference.window_seconds) {
+      summary = t('usage.windowProgress', { generated: usage.generated_tokens });
+    } else {
+      summary = t('usage.generated', { generated: usage.generated_tokens, max: maxNewTokens, prompt });
+    }
+  }
+  if (usage.speakers_before_reid != null && usage.speakers_after_reid != null) {
+    summary += ' · ' + t('usage.speakers', {
+      before: usage.speakers_before_reid,
+      after: usage.speakers_after_reid,
+      merged: Math.max(0, usage.speakers_before_reid - usage.speakers_after_reid),
     });
   }
-  if (usage.windows_total == null && inference.window_seconds) return t('usage.windowProgress', { generated: usage.generated_tokens });
-  return t('usage.generated', { generated: usage.generated_tokens, max: maxNewTokens, prompt });
+  return summary;
 }
 
 function truncationWarning(job) {

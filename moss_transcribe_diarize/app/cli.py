@@ -41,6 +41,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-len", type=int, default=131072, help="Input plus output context limit for each analysis window.")
     parser.add_argument("--window-seconds", type=float, default=180.0, help="Maximum audio duration per model call.")
     parser.add_argument("--overlap-seconds", type=float, default=30.0, help="Minimum overlap between adjacent windows; cannot exceed half a window.")
+    parser.add_argument(
+        "--no-speaker-reid",
+        action="store_true",
+        help="Disable cross-window speaker re-identification and acoustic speaker merging.",
+    )
+    parser.add_argument(
+        "--speaker-reid-threshold",
+        type=float,
+        default=None,
+        help="Cosine voiceprint threshold in (0, 1) for merging speakers; defaults to a conservative calibrated value.",
+    )
     parser.add_argument("--decoding", choices=["greedy", "sample"], default="greedy")
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--render", action="store_true", help="Burn subtitle.ass into output.mp4 with FFmpeg.")
@@ -70,6 +81,8 @@ def main() -> None:
             window_seconds=args.window_seconds,
             overlap_seconds=args.overlap_seconds,
             max_new_tokens=args.max_new_tokens,
+            speaker_reid=not args.no_speaker_reid,
+            speaker_reid_threshold=args.speaker_reid_threshold,
         ),
         workspace=out_dir,
     )
