@@ -10,6 +10,7 @@ from moss_transcribe_diarize.app.ffmpeg import (
     FFmpegAvailability,
     burn_ass_subtitles,
     detect_ffmpeg,
+    has_video_stream,
     probe_video_size,
 )
 from moss_transcribe_diarize.cancellation import CancellationToken, TaskCancelled
@@ -80,6 +81,20 @@ class FFmpegTest(unittest.TestCase):
             self.assertTrue(process.terminated)
             self.assertFalse(process.killed)
             self.assertFalse(output_path.exists())
+
+    def test_has_video_stream_ignores_attached_artwork(self):
+        media = {
+            "streams": [
+                {"codec_type": "audio"},
+                {"codec_type": "video", "disposition": {"attached_pic": 1}},
+            ]
+        }
+        with patch("moss_transcribe_diarize.app.ffmpeg.probe_media", return_value=media):
+            self.assertIs(has_video_stream("song.mp3"), False)
+
+    def test_has_video_stream_is_unknown_when_probe_fails(self):
+        with patch("moss_transcribe_diarize.app.ffmpeg.probe_media", side_effect=RuntimeError("missing ffprobe")):
+            self.assertIsNone(has_video_stream("clip.mp4"))
 
 
 if __name__ == "__main__":

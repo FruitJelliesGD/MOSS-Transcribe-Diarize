@@ -429,6 +429,7 @@ class AppApiTest(unittest.TestCase):
                     "moss_transcribe_diarize.app.jobs.detect_ffmpeg",
                     return_value=SimpleNamespace(available=True),
                 ),
+                patch("moss_transcribe_diarize.app.jobs.has_video_stream", return_value=True),
                 patch("moss_transcribe_diarize.app.jobs.burn_ass_subtitles", side_effect=blocking_burn),
             ):
                 rendering = client.post(f"/api/jobs/{job_id}/render", json={"style": {}})

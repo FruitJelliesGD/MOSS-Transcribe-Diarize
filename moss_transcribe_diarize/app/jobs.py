@@ -24,7 +24,7 @@ from moss_transcribe_diarize.subtitle import (
 )
 from moss_transcribe_diarize.longform import LongformOptions, LongformTranscriber
 
-from .ffmpeg import burn_ass_subtitles, detect_ffmpeg, probe_video_size
+from .ffmpeg import burn_ass_subtitles, detect_ffmpeg, has_video_stream, probe_video_size
 from .model_runner import ModelRunner
 
 
@@ -153,6 +153,7 @@ class JobRecord:
             "srt": str(self.srt_path),
             "ass": str(self.ass_path),
             "mp4": str(self.output_path),
+            "mp4_available": self.output_path.is_file(),
         }
         return data
 
@@ -439,6 +440,11 @@ class JobManager:
             raise JobManagerError("job_not_running", "A cancelled job cannot be rendered.")
         if not detect_ffmpeg().available:
             raise JobManagerError("ffmpeg_unavailable", "ffmpeg and ffprobe are not available on PATH.")
+        if has_video_stream(job.input_path) is False:
+            raise JobManagerError(
+                "no_video_stream",
+                "Cannot burn subtitles into an audio-only input.",
+            )
         if not job.segments_path.exists():
             raise JobManagerError("subtitles_unavailable", "No subtitle segments are available for this job.")
         with self._state_lock:
