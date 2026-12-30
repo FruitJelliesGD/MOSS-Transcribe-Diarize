@@ -349,7 +349,7 @@ class MergeTest(unittest.TestCase):
             0,
             12,
             [
-                (6, 10, "S01", "we can start the deployment now"),
+                (6, 10, "S01", "we need to finish the report before the meeting starts tomorrow morning everyone"),
                 (11.0, 11.5, "S01", "bridge words for speaker evidence"),
             ],
             media_end=17,
@@ -360,14 +360,34 @@ class MergeTest(unittest.TestCase):
             17,
             [
                 (6.0, 6.5, "S01", "bridge words for speaker evidence"),
-                (2, 6, "S01", "let us begin the production rollout immediately"),
+                (2, 6, "S01", "we really must complete this report before that meeting begins tomorrow morning everybody"),
             ],
             media_end=17,
         )
         merged = assemble_window_transcripts([first, second])
-        deployment = [segment for segment in merged if "deploy" in segment.text or "rollout" in segment.text]
-        self.assertEqual(len(deployment), 1)
-        self.assertEqual(deployment[0].speaker, "S01")
+        report = [segment for segment in merged if "report" in segment.text]
+        self.assertEqual(len(report), 1)
+        self.assertEqual(report[0].speaker, "S01")
+
+    def test_unequal_overlapping_views_with_reworded_asr_are_emitted_once(self):
+        first = self.window(
+            0,
+            0,
+            180,
+            [(130, 179, "S01", "we need to finish the report before the meeting starts tomorrow morning everyone")],
+            media_end=200,
+        )
+        second = self.window(
+            1,
+            150,
+            200,
+            [(0, 30, "S01", "we really must complete this report before that meeting begins tomorrow morning everybody")],
+            media_end=200,
+        )
+        merged = assemble_window_transcripts([first, second])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].speaker, "S01")
+        self.assertEqual(merged[0].text, first.segments[0].text)
 
     def test_short_distinct_utterance_nested_in_a_longer_turn_is_not_deleted(self):
         first = self.window(

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import re
+from collections import Counter
 
 from moss_transcribe_diarize.transcript_parser import TranscriptSegment
 
@@ -90,11 +91,33 @@ def _same_utterance(left: _Candidate, right: _Candidate) -> bool:
     # left/right context. A single speaker cannot produce two long overlapping
     # turns, so high temporal overlap is duplicate evidence even when wording
     # changes. Keep the stronger transcript instead of emitting both.
+    shorter = min(left.end - left.start, right.end - right.start)
     longer = max(left.end - left.start, right.end - right.start)
-    # Measure against the longer span. A short, different utterance nested in a
-    # longer turn must survive (overlap / longer is tiny), while two comparable
-    # views of the same audio still pass (overlap / longer is high).
-    return overlap > 0 and longer > 0 and overlap / longer >= 0.65
+    if overlap <= 0 or shorter <= 0 or overlap / shorter < 0.65 or overlap / longer < 0.35:
+        return False
+    # Equal-looking timestamps are not enough: unrelated short and long turns
+    # can be nested. Tokens and character order must also carry duplicate
+    # evidence, so that re-worded ASR views merge without eating distinct text.
+    return _duplicate_text_evidence(left.text, right.text)
+
+
+def _duplicate_text_evidence(left: str, right: str) -> bool:
+    left_normal = _normal(left)
+    right_normal = _normal(right)
+    if not left_normal or not right_normal:
+        return False
+    similarity = SequenceMatcher(None, left_normal, right_normal, autojunk=False).ratio()
+    if similarity >= 0.50:
+        return True
+    if similarity < 0.35:
+        return False
+    left_tokens = [token[0] for token in _content_tokens(left)]
+    right_tokens = [token[0] for token in _content_tokens(right)]
+    if not left_tokens or not right_tokens:
+        return False
+    common = sum((Counter(left_tokens) & Counter(right_tokens)).values())
+    coverage = common / float(min(len(left_tokens), len(right_tokens)))
+    return coverage >= 0.65
 
 
 def _assign_global_speakers(windows: list[WindowTranscript]) -> list[list[tuple[TranscriptSegment, int]]]:
