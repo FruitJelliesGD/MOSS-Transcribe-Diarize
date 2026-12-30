@@ -120,6 +120,10 @@ let ffmpegAvailable = false;
 let activeSegmentIndex = -1;
 let activeSegmentIndexesKey = null;
 let selectedSegmentIndex = -1;
+let selectedSegmentIndexes = new Set();
+let selectionAnchorIndex = -1;
+let suppressSegmentRowClick = false;
+let segmentBoxSelection = null;
 let assPlayRes = { x: 1920, y: 1080 };
 let layoutFitFrame = 0;
 let editorDirty = false;
@@ -162,6 +166,9 @@ let waveformViewStart = 0;
 let waveformFollowRaf = 0;
 let waveformFollowLastTime = 0;
 let waveformSegments = [];
+let waveformDragState = null;
+let waveformDragSelection = null;
+let suppressWaveformClick = false;
 let activeSegmentIndexes = new Set();
 let lastPlaybackClockText = '';
 let previewFullscreen = false;
@@ -697,6 +704,8 @@ previewModeToggleEl.addEventListener('click', () => {
   if (!currentJob || !hasRenderedOutput(currentJob)) return;
   setPreviewElement(currentJob, !previewViewingOutput, { preserveTime: true });
 });
+tbody.addEventListener('mousedown', handleSegmentRowMouseDown, true);
+waveformWrapEl.addEventListener('mousedown', handleWaveformMouseDown);
 waveformWrapEl.addEventListener('mousemove', handleWaveformHover);
 waveformWrapEl.addEventListener('mouseleave', handleWaveformLeave);
 waveformWrapEl.addEventListener('click', handleWaveformClick);
@@ -1013,6 +1022,35 @@ function jobDurationSeconds(job) {
   return (updated - created) / 1000;
 }
 
+function jobAverageTokenSpeed(job) {
+  const usage = job && job.usage ? job.usage : {};
+  if (usage.tokens_per_sec != null) {
+    const reported = Number(usage.tokens_per_sec);
+    if (Number.isFinite(reported) && reported >= 0) return reported;
+  }
+  const rawTokens = usage.generated_tokens == null ? job && job.generated_tokens : usage.generated_tokens;
+  if (rawTokens == null) return null;
+  const tokens = Number(rawTokens);
+  if (!Number.isFinite(tokens) || tokens < 0) return null;
+  const rawElapsed = usage.elapsed_sec == null ? job && job.elapsed_sec : usage.elapsed_sec;
+  let elapsed = Number(rawElapsed);
+  if ((!Number.isFinite(elapsed) || elapsed <= 0) && job && !RUNNING_STATES.has(job.status)) {
+    elapsed = Number(jobDurationSeconds(job));
+  }
+  if (!Number.isFinite(elapsed) || elapsed <= 0) return null;
+  return tokens / elapsed;
+}
+
+function formatTokenSpeed(speed) {
+  if (speed == null) return '';
+  const value = Number(speed);
+  if (!Number.isFinite(value) || value < 0) return '';
+  return new Intl.NumberFormat(getLocale(), {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  }).format(value);
+}
+
 function jobProgressPercent(job) {
   const value = Number(job && job.progress);
   return Math.round(Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0)) * 100);
@@ -1084,6 +1122,9 @@ function renderJobList() {
     const durationSeconds = jobDurationSeconds(job);
     const duration = formatCompactDuration(durationSeconds);
     const fullDuration = formatDuration(durationSeconds);
+    const tokenSpeed = jobAverageTokenSpeed(job);
+    const tokenSpeedText = formatTokenSpeed(tokenSpeed);
+    const showTokenSpeed = tokenSpeedText !== '' || RUNNING_STATES.has(job.status);
     const metaParts = [];
     if (kindLabel) {
       metaParts.push(`<span class="task-kind">${escapeHtml(kindLabel)}</span>`);
@@ -1093,6 +1134,17 @@ function renderJobList() {
     }
     if (duration) {
       metaParts.push(`<span>${escapeHtml(t('jobs.durationShort', { duration }))}</span>`);
+    }
+    if (showTokenSpeed) {
+      const speedText = tokenSpeedText
+        ? t('jobs.speedShort', { speed: tokenSpeedText })
+        : t('jobs.speedPending');
+      const speedTitle = tokenSpeedText
+        ? t('jobs.speedTitle', { speed: tokenSpeedText })
+        : t('jobs.speedPendingTitle');
+      metaParts.push(
+        `<span class="task-speed" title="${escapeHtml(speedTitle)}">${escapeHtml(speedText)}</span>`
+      );
     }
     const cardTitle = [
       name,
@@ -1148,6 +1200,7 @@ async function recoverFromMissingJob() {
 }
 
 async function selectJob(jobId, options = {}) {
+  pausePreviewForJobSwitch(jobId);
   const local = jobs.find((job) => job.id === jobId);
   currentJob = local || currentJob;
   renderJobList();
@@ -1202,6 +1255,7 @@ function renderCurrentJob(job, options = {}) {
 
 function showImportView(options = {}) {
   const clearDraft = options.clearDraft === true;
+  pausePreviewForJobSwitch(null);
   if (clearDraft) {
     resetImportMode();
     fileInput.value = '';
@@ -1265,6 +1319,7 @@ function handleFileSelection() {
   renderSelectedFileInfo(file);
   if (file) {
     clearImportError();
+    pausePreviewForJobSwitch(null);
     previewViewingOutput = false;
     previewToolbarEl.classList.add('is-hidden');
     previewModeToggleEl.classList.add('is-hidden');
@@ -1474,6 +1529,7 @@ function updatePreviewModeControls(job) {
 function setPreviewElement(job, outputMode, options = {}) {
   const nextOutputMode = !!(outputMode && hasRenderedOutput(job));
   const restoreTime = options.preserveTime ? Number(preview.currentTime || 0) : 0;
+  if (!preview.paused) preview.pause();
   stopWaveformFollow();
   stopPreviewSync();
   if (restoreTime > 0) {
@@ -1492,6 +1548,18 @@ function setPreviewElement(job, outputMode, options = {}) {
   if (!options.keepError) clearPreviewError();
   updatePreviewModeControls(job);
   updateSubtitlePreview();
+  updatePlaybackControls();
+}
+
+function pausePreviewForJobSwitch(nextJobId) {
+  const previewJobId = preview.dataset.jobId || (currentJob && currentJob.id) || null;
+  if (nextJobId && previewJobId === nextJobId) return;
+  stopPreviewSync();
+  if (!preview.paused) {
+    try {
+      preview.pause();
+    } catch (err) {}
+  }
   updatePlaybackControls();
 }
 
@@ -1571,6 +1639,7 @@ function updateRerunAction(job) {
 }
 
 function showRerunDraft(job) {
+  pausePreviewForJobSwitch(null);
   const usage = job.usage || {};
   const inference = job.inference || {};
   const currentMax = Number(usage.max_new_tokens || inference.max_new_tokens || 0);
@@ -2069,6 +2138,8 @@ function speakerDisplayName(speaker) {
 }
 
 function renderSegments(segments, options = {}) {
+  cancelSegmentBoxSelection();
+  cancelWaveformDrag();
   waveformBaseDirty = true;
   refreshWaveformSegments(segments);
   editingTableRenderInProgress = true;
@@ -2078,6 +2149,9 @@ function renderSegments(segments, options = {}) {
     activeSegmentIndexesKey = null;
     activeSegmentIndexes = new Set();
     selectedSegmentIndex = -1;
+    selectedSegmentIndexes = new Set();
+    selectionAnchorIndex = -1;
+    suppressSegmentRowClick = false;
     for (const [index, segment] of segments.entries()) {
       const tr = document.createElement('tr');
       tr.dataset.id = segment.id;
@@ -2099,9 +2173,21 @@ function renderSegments(segments, options = {}) {
         </td>
       `;
       tr.addEventListener('click', (event) => {
+        if (suppressSegmentRowClick) {
+          suppressSegmentRowClick = false;
+          return;
+        }
+        const rowIndex = Number(tr.dataset.index);
+        const toggle = event.ctrlKey || event.metaKey;
+        if (!event.altKey && (toggle || event.shiftKey)) {
+          event.preventDefault();
+          tr.focus({ preventScroll: true });
+          if (event.shiftKey) selectSegmentRangeTo(rowIndex, toggle);
+          else toggleSelectedSegment(rowIndex);
+          return;
+        }
         if (event.target.closest('input, textarea')) return;
         tr.focus({ preventScroll: true });
-        const rowIndex = Number(tr.dataset.index);
         setSelectedSegment(rowIndex);
         const start = Number(tr.querySelector('.start').value);
         if (Number.isFinite(start)) preview.currentTime = Math.max(0, start);
@@ -2492,6 +2578,22 @@ function drawWaveform() {
   const duration = mediaDurationSeconds();
   const view = waveformView();
   if (duration > 0 && view.viewDuration > 0) {
+    if (selectedSegmentIndexes.size) {
+      const laneY = height - 13;
+      const laneHeight = 8;
+      ctx.fillStyle = '#bd8a16';
+      for (const index of selectedSegmentIndexes) {
+        const segment = waveformSegments[index];
+        if (!segment) continue;
+        const start = Number(segment.start);
+        const end = Number(segment.end);
+        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+        const x0 = Math.max(0, Math.min(width, waveformTimeToX(start, width, view)));
+        const x1 = Math.max(0, Math.min(width, waveformTimeToX(end, width, view)));
+        if (x1 <= 0 || x0 >= width) continue;
+        ctx.fillRect(Math.floor(x0), laneY, Math.max(1, Math.ceil(x1 - x0)), laneHeight);
+      }
+    }
     if (activeSegmentIndexes.size) {
       const laneY = height - 13;
       const laneHeight = 8;
@@ -2506,6 +2608,25 @@ function drawWaveform() {
         const x1 = Math.max(0, Math.min(width, waveformTimeToX(end, width, view)));
         if (x1 <= 0 || x0 >= width) continue;
         ctx.fillRect(Math.floor(x0), laneY, Math.max(1, Math.ceil(x1 - x0)), laneHeight);
+      }
+    }
+    if (waveformDragSelection) {
+      const startTime = Math.max(0, Math.min(duration, Math.min(
+        waveformDragSelection.startTime,
+        waveformDragSelection.endTime,
+      )));
+      const endTime = Math.max(0, Math.min(duration, Math.max(
+        waveformDragSelection.startTime,
+        waveformDragSelection.endTime,
+      )));
+      const x0 = Math.max(0, Math.min(width, waveformTimeToX(startTime, width, view)));
+      const x1 = Math.max(0, Math.min(width, waveformTimeToX(endTime, width, view)));
+      if (x1 > x0) {
+        ctx.fillStyle = 'rgba(0, 125, 119, 0.16)';
+        ctx.fillRect(x0, 10, x1 - x0, height - 12);
+        ctx.strokeStyle = '#007d77';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x0 + 0.5, 10.5, Math.max(0, x1 - x0 - 1), Math.max(0, height - 13));
       }
     }
     const currentTime = Math.max(0, Math.min(duration, Number(preview.currentTime || 0)));
@@ -2566,7 +2687,85 @@ function handleWaveformLeave() {
   drawWaveform();
 }
 
+function handleWaveformMouseDown(event) {
+  if (event.button !== 0) return;
+  const info = waveformTimeAtEvent(event);
+  if (!info) return;
+  cancelWaveformDrag();
+  suppressWaveformClick = false;
+  const additive = !!(event.ctrlKey || event.metaKey);
+  waveformDragState = {
+    startX: event.clientX,
+    startY: event.clientY,
+    startTime: info.time,
+    endTime: info.time,
+    additive,
+    base: new Set(additive ? selectedSegmentIndexes : []),
+    basePrimary: selectedSegmentIndex,
+    active: false,
+  };
+  window.addEventListener('mousemove', handleWaveformDragMove);
+  window.addEventListener('mouseup', handleWaveformDragEnd);
+  window.addEventListener('blur', cancelWaveformDrag);
+}
+
+function updateWaveformDragSelection(state) {
+  const indexes = selectedSegmentIndexesInTimeRange(state.startTime, state.endTime, waveformSegments);
+  if (!indexes.length && state.additive) return;
+  const next = new Set(state.base);
+  for (const index of indexes) next.add(index);
+  const primary = state.additive && next.has(state.basePrimary)
+    ? state.basePrimary
+    : (indexes.length ? indexes[indexes.length - 1] : -1);
+  setSelectedSegments(next, primary, primary);
+}
+
+function handleWaveformDragMove(event) {
+  const state = waveformDragState;
+  if (!state) return;
+  const info = waveformTimeAtEvent(event);
+  if (!info) return;
+  state.endTime = info.time;
+  if (!state.active) {
+    if (Math.hypot(event.clientX - state.startX, event.clientY - state.startY) < 5) return;
+    state.active = true;
+  }
+  event.preventDefault();
+  waveformDragSelection = { startTime: state.startTime, endTime: state.endTime };
+  updateWaveformDragSelection(state);
+  drawWaveform();
+}
+
+function handleWaveformDragEnd(event) {
+  const state = waveformDragState;
+  if (!state) return;
+  if (state.active) {
+    const info = waveformTimeAtEvent(event);
+    if (info) {
+      state.endTime = info.time;
+      waveformDragSelection = { startTime: state.startTime, endTime: state.endTime };
+      updateWaveformDragSelection(state);
+    }
+    suppressWaveformClick = true;
+  }
+  cancelWaveformDrag();
+}
+
+function cancelWaveformDrag() {
+  if (!waveformDragState) return;
+  window.removeEventListener('mousemove', handleWaveformDragMove);
+  window.removeEventListener('mouseup', handleWaveformDragEnd);
+  window.removeEventListener('blur', cancelWaveformDrag);
+  waveformDragState = null;
+  waveformDragSelection = null;
+  drawWaveform();
+}
+
 function handleWaveformClick(event) {
+  if (suppressWaveformClick) {
+    suppressWaveformClick = false;
+    return;
+  }
   const info = waveformTimeAtEvent(event);
   if (!info) return;
   waveformCanvasEl.focus({ preventScroll: true });
@@ -2795,18 +2994,211 @@ function closeToolbarMore() {
 
 function currentSelectedSegmentIndex() {
   const rowCount = tbody.querySelectorAll('tr').length;
-  if (selectedSegmentIndex >= 0 && selectedSegmentIndex < rowCount) return selectedSegmentIndex;
-  if (activeSegmentIndex >= 0 && activeSegmentIndex < rowCount) return activeSegmentIndex;
-  return -1;
+  return selectedSegmentIndex >= 0 && selectedSegmentIndex < rowCount ? selectedSegmentIndex : -1;
+}
+
+function currentSelectedSegmentIndexes() {
+  const indexes = [...selectedSegmentIndexes]
+    .filter((index) => Number.isInteger(index) && index >= 0 && index < tbody.querySelectorAll('tr').length)
+    .sort((left, right) => left - right);
+  if (indexes.length) return indexes;
+  const primary = currentSelectedSegmentIndex();
+  return primary >= 0 ? [primary] : [];
+}
+
+function setSelectedSegments(indexes, primaryIndex = -1, anchorIndex = primaryIndex) {
+  const rowCount = tbody.querySelectorAll('tr').length;
+  const valid = new Set();
+  for (const index of indexes || []) {
+    const normalized = Number(index);
+    if (Number.isInteger(normalized) && normalized >= 0 && normalized < rowCount) valid.add(normalized);
+  }
+  selectedSegmentIndexes = valid;
+  const normalizedPrimary = Number(primaryIndex);
+  selectedSegmentIndex = valid.has(normalizedPrimary) ? normalizedPrimary : (valid.size ? Math.min(...valid) : -1);
+  const normalizedAnchor = Number(anchorIndex);
+  selectionAnchorIndex = valid.has(normalizedAnchor) ? normalizedAnchor : selectedSegmentIndex;
+  for (const [index, tr] of [...tbody.querySelectorAll('tr')].entries()) {
+    tr.classList.toggle('selected', selectedSegmentIndexes.has(index));
+  }
+  updateSegmentActionControls();
+  if (!waveformFollowRaf) drawWaveform();
 }
 
 function setSelectedSegment(index) {
-  const rowCount = tbody.querySelectorAll('tr').length;
-  selectedSegmentIndex = index >= 0 && index < rowCount ? index : -1;
-  for (const tr of tbody.querySelectorAll('tr')) {
-    tr.classList.toggle('selected', Number(tr.dataset.index) === selectedSegmentIndex);
+  const normalized = Number(index);
+  if (!Number.isInteger(normalized) || normalized < 0) {
+    setSelectedSegments([], -1, -1);
+    return;
   }
-  updateSegmentActionControls();
+  setSelectedSegments([normalized], normalized, normalized);
+}
+
+function toggleSelectedSegment(index) {
+  const rowCount = tbody.querySelectorAll('tr').length;
+  if (!Number.isInteger(index) || index < 0 || index >= rowCount) return;
+  const next = new Set(selectedSegmentIndexes);
+  let primary = selectedSegmentIndex;
+  let anchor = selectionAnchorIndex;
+  if (next.has(index)) {
+    next.delete(index);
+    if (primary === index) primary = next.size ? Math.min(...next) : -1;
+    if (!next.has(anchor)) anchor = primary;
+  } else {
+    next.add(index);
+    primary = index;
+    anchor = index;
+  }
+  setSelectedSegments(next, primary, anchor);
+}
+
+function selectSegmentRangeTo(index, additive = false) {
+  const rowCount = tbody.querySelectorAll('tr').length;
+  if (!Number.isInteger(index) || index < 0 || index >= rowCount) return;
+  const anchor = Number.isInteger(selectionAnchorIndex) && selectionAnchorIndex >= 0 && selectionAnchorIndex < rowCount
+    ? selectionAnchorIndex
+    : index;
+  const start = Math.min(anchor, index);
+  const end = Math.max(anchor, index);
+  const next = additive ? new Set(selectedSegmentIndexes) : new Set();
+  for (let rowIndex = start; rowIndex <= end; rowIndex += 1) next.add(rowIndex);
+  setSelectedSegments(next, index, anchor);
+}
+
+function selectedSegmentIndexesInTimeRange(startTime, endTime, segments) {
+  const start = Math.min(startTime, endTime);
+  const end = Math.max(startTime, endTime);
+  const indexes = [];
+  for (const [index, segment] of (segments || []).entries()) {
+    const segmentStart = Number(segment.start);
+    const segmentEnd = Number(segment.end);
+    if (
+      Number.isFinite(segmentStart)
+      && Number.isFinite(segmentEnd)
+      && segmentEnd > segmentStart
+      && segmentEnd > start
+      && segmentStart < end
+    ) {
+      indexes.push(index);
+    }
+  }
+  return indexes;
+}
+
+function selectedSegmentIndexesInRectangle(left, top, right, bottom) {
+  const indexes = [];
+  const rows = tbody.querySelectorAll('tr');
+  for (const [index, tr] of [...rows].entries()) {
+    const rect = tr.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) continue;
+    if (rect.right < left || rect.left > right || rect.bottom < top || rect.top > bottom) continue;
+    indexes.push(index);
+  }
+  return indexes;
+}
+
+function handleSegmentRowMouseDown(event) {
+  if (event.button !== 0) return;
+  const target = event.target instanceof Element ? event.target : null;
+  const tr = target ? target.closest('#segments tr') : null;
+  if (!tr || !tbody.contains(tr)) return;
+  suppressSegmentRowClick = false;
+  if (event.altKey || (!event.ctrlKey && !event.metaKey && !event.shiftKey)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.shiftKey) beginSegmentBoxSelection(event, tr);
+}
+
+function beginSegmentBoxSelection(event, tr) {
+  cancelSegmentBoxSelection();
+  const additive = !!(event.ctrlKey || event.metaKey);
+  segmentBoxSelection = {
+    startX: event.clientX,
+    startY: event.clientY,
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    startRow: Number(tr.dataset.index),
+    additive,
+    base: new Set(additive ? selectedSegmentIndexes : []),
+    basePrimary: selectedSegmentIndex,
+    active: false,
+    box: null,
+  };
+  window.addEventListener('mousemove', handleSegmentBoxMouseMove);
+  window.addEventListener('mouseup', handleSegmentBoxMouseUp);
+  window.addEventListener('blur', cancelSegmentBoxSelection);
+}
+
+function segmentBoxBounds(state) {
+  return {
+    left: Math.min(state.startX, state.pointerX),
+    top: Math.min(state.startY, state.pointerY),
+    right: Math.max(state.startX, state.pointerX),
+    bottom: Math.max(state.startY, state.pointerY),
+  };
+}
+
+function updateSegmentBoxSelection(state) {
+  const bounds = segmentBoxBounds(state);
+  const indexes = selectedSegmentIndexesInRectangle(bounds.left, bounds.top, bounds.right, bounds.bottom);
+  if (!indexes.length && state.additive) return;
+  const next = new Set(state.base);
+  for (const index of indexes) next.add(index);
+  const primary = state.additive && next.has(state.basePrimary)
+    ? state.basePrimary
+    : (indexes.length ? indexes[indexes.length - 1] : -1);
+  setSelectedSegments(next, primary, indexes.length ? state.startRow : primary);
+}
+
+function handleSegmentBoxMouseMove(event) {
+  const state = segmentBoxSelection;
+  if (!state) return;
+  state.pointerX = event.clientX;
+  state.pointerY = event.clientY;
+  if (!state.active) {
+    if (Math.hypot(state.pointerX - state.startX, state.pointerY - state.startY) < 5) return;
+    state.active = true;
+    suppressSegmentRowClick = true;
+    state.box = document.createElement('div');
+    state.box.className = 'segment-selection-box';
+    state.box.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(state.box);
+    document.body.classList.add('is-box-selecting');
+    if (window.getSelection) {
+      const selection = window.getSelection();
+      if (selection) selection.removeAllRanges();
+    }
+  }
+  event.preventDefault();
+  const bounds = segmentBoxBounds(state);
+  state.box.style.left = bounds.left + 'px';
+  state.box.style.top = bounds.top + 'px';
+  state.box.style.width = Math.max(0, bounds.right - bounds.left) + 'px';
+  state.box.style.height = Math.max(0, bounds.bottom - bounds.top) + 'px';
+  updateSegmentBoxSelection(state);
+}
+
+function handleSegmentBoxMouseUp(event) {
+  const state = segmentBoxSelection;
+  if (!state) return;
+  if (state.active) {
+    state.pointerX = event.clientX;
+    state.pointerY = event.clientY;
+    updateSegmentBoxSelection(state);
+    suppressSegmentRowClick = true;
+  }
+  cancelSegmentBoxSelection();
+}
+
+function cancelSegmentBoxSelection() {
+  const state = segmentBoxSelection;
+  if (!state) return;
+  window.removeEventListener('mousemove', handleSegmentBoxMouseMove);
+  window.removeEventListener('mouseup', handleSegmentBoxMouseUp);
+  window.removeEventListener('blur', cancelSegmentBoxSelection);
+  if (state.box) state.box.remove();
+  document.body.classList.remove('is-box-selecting');
+  segmentBoxSelection = null;
 }
 
 function clearSearchMatchHighlight() {
@@ -2901,7 +3293,10 @@ function finishSegmentMutation(segments, selectedIndex, statusKey, statusParams 
   }
   recordEditorHistory();
   syncEditorDirtyFromDOM();
-  setEditorStatus(statusKey, statusParams);
+  setEditorStatus(statusKey, statusParams, {
+    plural: !!options.statusPlural,
+    count: options.statusCount,
+  });
 }
 
 function addSegment() {
@@ -2942,18 +3337,27 @@ function deleteSelectedSegment() {
   if (!currentJob) return;
   commitPendingEditorHistory();
   const segments = collectSegments();
-  const targetIndex = currentSelectedSegmentIndex();
-  if (targetIndex < 0) {
+  const selectedIndexes = currentSelectedSegmentIndexes();
+  if (!selectedIndexes.length) {
     setEditorStatus('editor.selectRowFirst', {}, { kind: 'error' });
     return;
   }
-  segments.splice(targetIndex, 1);
+  const selectedSet = new Set(selectedIndexes);
+  const primaryIndex = selectedSet.has(currentSelectedSegmentIndex())
+    ? currentSelectedSegmentIndex()
+    : selectedIndexes[0];
+  const remaining = segments.filter((_segment, index) => !selectedSet.has(index));
   searchCursor = null;
   clearSearchMatchHighlight();
   finishSegmentMutation(
-    segments,
-    Math.min(targetIndex, segments.length - 1),
-    'editor.rowDeleted'
+    remaining,
+    Math.min(primaryIndex, remaining.length - 1),
+    selectedIndexes.length === 1 ? 'editor.rowDeleted' : 'editor.rowsDeleted',
+    { count: selectedIndexes.length },
+    {
+      statusPlural: selectedIndexes.length > 1,
+      statusCount: selectedIndexes.length,
+    }
   );
 }
 
@@ -3524,19 +3928,28 @@ function tokenUsageSummary(job) {
   const usage = job.usage || {};
   const inference = job.inference || {};
   const maxNewTokens = usage.max_new_tokens || inference.max_new_tokens || 0;
-  if (usage.generated_tokens == null) return t('usage.pending', { max: maxNewTokens });
-  const prompt = usage.prompt_tokens == null ? '' : t('usage.prompt', { prompt: usage.prompt_tokens });
-  if (usage.windows_total) {
-    return t('usage.windows', {
+  let summary;
+  if (usage.generated_tokens == null) {
+    summary = t('usage.pending', { max: maxNewTokens });
+  } else if (usage.windows_total) {
+    const prompt = usage.prompt_tokens == null ? '' : t('usage.prompt', { prompt: usage.prompt_tokens });
+    summary = t('usage.windows', {
       generated: usage.generated_tokens,
       total: usage.windows_total,
       completed: usage.windows_completed,
       attempts: usage.attempts || usage.windows_completed,
       prompt,
     });
+  } else if (usage.windows_total == null && inference.window_seconds) {
+    summary = t('usage.windowProgress', { generated: usage.generated_tokens });
+  } else {
+    const prompt = usage.prompt_tokens == null ? '' : t('usage.prompt', { prompt: usage.prompt_tokens });
+    summary = t('usage.generated', { generated: usage.generated_tokens, max: maxNewTokens, prompt });
   }
-  if (usage.windows_total == null && inference.window_seconds) return t('usage.windowProgress', { generated: usage.generated_tokens });
-  return t('usage.generated', { generated: usage.generated_tokens, max: maxNewTokens, prompt });
+  const speedText = formatTokenSpeed(jobAverageTokenSpeed(job));
+  if (speedText) summary += ' · ' + t('usage.speed', { speed: speedText });
+  else if (RUNNING_STATES.has(job.status)) summary += ' · ' + t('jobs.speedPending');
+  return summary;
 }
 
 function truncationWarning(job) {

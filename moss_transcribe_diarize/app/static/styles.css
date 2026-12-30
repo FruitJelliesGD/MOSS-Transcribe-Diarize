@@ -426,6 +426,11 @@
       line-height: 1.35;
     }
     .task-time span { overflow-wrap: anywhere; }
+    .task-speed {
+      color: var(--teal);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
     .task-kind {
       display: inline-flex;
       align-items: center;
@@ -700,7 +705,8 @@
       border-radius: 6px;
       background: #fffdfa;
       overflow: hidden;
-      cursor: pointer;
+      cursor: crosshair;
+      user-select: none;
     }
     .waveform-wrap:focus-within {
       border-color: var(--teal);
@@ -972,6 +978,19 @@
       background: #fff2b8;
       outline: 2px solid #c79200;
       outline-offset: -2px;
+    }
+    .segment-selection-box {
+      position: fixed;
+      z-index: 1000;
+      border: 1px solid var(--teal);
+      border-radius: 2px;
+      background: rgba(0, 125, 119, 0.12);
+      pointer-events: none;
+    }
+    body.is-box-selecting,
+    body.is-box-selecting * {
+      cursor: crosshair !important;
+      user-select: none !important;
     }
     .subtitle-table tbody tr.invalid {
       background: #fff0ec;
