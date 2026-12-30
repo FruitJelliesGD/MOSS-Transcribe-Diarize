@@ -4,14 +4,19 @@ from collections.abc import Iterable
 
 from moss_transcribe_diarize.transcript_parser import TranscriptSegment, parse_transcript
 
+from .linebreak import (
+    DEFAULT_MAX_CHARS as LINEBREAK_MAX_CHARS,
+    allocate_subtitle_times,
+    normalize_subtitle_text,
+    split_subtitle_text,
+)
 from .models import SubtitleSegment
 
 
 DEFAULT_MIN_DURATION = 1.0
 DEFAULT_MAX_DURATION = 6.0
-DEFAULT_MAX_CHARS = 24
+DEFAULT_MAX_CHARS = LINEBREAK_MAX_CHARS
 DEFAULT_MERGE_GAP = 0.3
-PUNCTUATION = "。！？!?；;，,、 "
 
 
 def subtitle_segments_from_transcript(
@@ -81,6 +86,58 @@ def coerce_subtitle_segments(segments: Iterable[SubtitleSegment | dict]) -> list
     return coerced
 
 
+def segment_subtitles(
+    segments: Iterable[SubtitleSegment | dict],
+    *,
+    max_chars: int = DEFAULT_MAX_CHARS,
+) -> list[SubtitleSegment]:
+    """Split long cues into natural, single-line subtitle segments.
+
+    This is deliberately less invasive than :func:`normalize_segments`: cues
+    that already fit are kept unchanged (same id, timing, speaker and text,
+    except that internal line breaks are collapsed).  Only cues longer than
+    ``max_chars`` are split, at natural punctuation, space or word boundaries,
+    and the resulting chunks partition the original start/end interval.
+    """
+    output: list[SubtitleSegment] = []
+    for index, item in enumerate(segments, start=1):
+        segment = item if isinstance(item, SubtitleSegment) else SubtitleSegment.from_dict(item, fallback_id=f"seg_{index:04d}")
+        text = normalize_subtitle_text(segment.text)
+        if not text:
+            continue
+        base_id = segment.id or f"seg_{index:04d}"
+        speaker = segment.speaker or "S00"
+        start = float(segment.start)
+        end = max(start, float(segment.end))
+        chunks = split_subtitle_text(text, max_chars=max_chars)
+        if len(chunks) <= 1:
+            output.append(
+                SubtitleSegment(
+                    id=base_id,
+                    start=start,
+                    end=end,
+                    speaker=speaker,
+                    text=chunks[0] if chunks else text,
+                )
+            )
+            continue
+        times = allocate_subtitle_times(start, end, chunks)
+        for chunk_index, (chunk, (chunk_start, chunk_end)) in enumerate(
+            zip(chunks, times, strict=True),
+            start=1,
+        ):
+            output.append(
+                SubtitleSegment(
+                    id=f"{base_id}_{chunk_index}",
+                    start=chunk_start,
+                    end=chunk_end,
+                    speaker=speaker,
+                    text=chunk,
+                )
+            )
+    return output
+
+
 def normalize_segments(
     segments: Iterable[SubtitleSegment | dict],
     *,
@@ -95,7 +152,6 @@ def normalize_segments(
     prepared = _merge_adjacent(prepared, merge_gap=merge_gap, max_chars=max_chars)
     prepared = _split_long_segments(
         prepared,
-        min_duration=min_duration,
         max_duration=max_duration,
         max_chars=max_chars,
     )
@@ -177,7 +233,6 @@ def _merge_adjacent(segments: list[SubtitleSegment], *, merge_gap: float, max_ch
 def _split_long_segments(
     segments: list[SubtitleSegment],
     *,
-    min_duration: float,
     max_duration: float,
     max_chars: int,
 ) -> list[SubtitleSegment]:
@@ -193,53 +248,22 @@ def _split_long_segments(
             output.append(segment)
             continue
 
-        total_chars = sum(max(len(chunk), 1) for chunk in chunks)
-        cursor = segment.start
-        for index, chunk in enumerate(chunks):
-            if index == len(chunks) - 1:
-                end = segment.end
-            else:
-                ratio = max(len(chunk), 1) / total_chars
-                end = cursor + max(min_duration, duration * ratio)
-                end = min(end, segment.end - min_duration * (len(chunks) - index - 1))
+        times = allocate_subtitle_times(segment.start, segment.end, chunks)
+        for index, (chunk, (start, end)) in enumerate(zip(chunks, times, strict=True)):
             output.append(
                 SubtitleSegment(
                     id=f"{segment.id}_{index + 1}",
-                    start=cursor,
-                    end=max(end, cursor + min_duration),
+                    start=start,
+                    end=end,
                     speaker=segment.speaker,
                     text=chunk,
                 )
             )
-            cursor = output[-1].end
     return output
 
 
 def _split_text(text: str, *, max_chars: int) -> list[str]:
-    text = text.strip()
-    if len(text) <= max_chars:
-        return [text]
-
-    chunks: list[str] = []
-    current: list[str] = []
-    for ch in text:
-        current.append(ch)
-        should_cut = len(current) >= max_chars or (ch in PUNCTUATION and len(current) >= max_chars // 2)
-        if should_cut:
-            chunks.append("".join(current).strip())
-            current.clear()
-    if current:
-        chunks.append("".join(current).strip())
-
-    compact: list[str] = []
-    for chunk in chunks:
-        if not chunk:
-            continue
-        if compact and len(compact[-1]) + len(chunk) <= max_chars:
-            compact[-1] = _join_text(compact[-1], chunk)
-        else:
-            compact.append(chunk)
-    return compact
+    return split_subtitle_text(text, max_chars=max_chars)
 
 
 def _join_text(left: str, right: str) -> str:

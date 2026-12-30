@@ -14,6 +14,7 @@ from .subtitle import (
     export_json,
     export_srt,
     normalize_segments,
+    segment_subtitles,
     subtitle_segments_from_transcript,
 )
 from .transcript_parser import (
@@ -43,5 +44,6 @@ __all__ = [
     "iter_transcript_segments",
     "normalize_segments",
     "parse_transcript",
+    "segment_subtitles",
     "subtitle_segments_from_transcript",
 ]

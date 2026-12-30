@@ -18,6 +18,7 @@ from moss_transcribe_diarize.subtitle import (
     export_ass,
     export_json,
     export_srt,
+    segment_subtitles,
     subtitle_segments_from_transcript,
     write_text,
 )
@@ -520,6 +521,7 @@ class JobManager:
             self._set_status(job, "postprocessing", 0.88, error=None)
             job.raw_transcript_path.write_text(result.text, encoding="utf-8")
             segments = subtitle_segments_from_transcript(result.text, postprocess=False)
+            segments = segment_subtitles(segments)
             self._write_subtitle_files(job, segments)
             job.prompt_len = result.prompt_len
             job.elapsed_sec = result.elapsed_sec
