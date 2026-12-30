@@ -44,6 +44,75 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .task-status-summary {
+      display: flex;
+      flex: 0 0 auto;
+      align-items: center;
+      justify-content: flex-start;
+      gap: 5px;
+      min-width: 0;
+      max-width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .task-status-summary::-webkit-scrollbar { display: none; }
+    .status-count {
+      display: inline-flex;
+      flex: 0 0 auto;
+      align-items: center;
+      gap: 5px;
+      min-height: 26px;
+      padding: 2px 8px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: #f7f4ed;
+      color: var(--muted);
+      font-size: 11px;
+      line-height: 16px;
+      white-space: nowrap;
+    }
+    .status-count .status-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: currentColor;
+      opacity: 0.75;
+    }
+    .status-count strong {
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 720;
+      font-variant-numeric: tabular-nums;
+    }
+    .status-count.running {
+      border-color: #b7d7cc;
+      background: #f0f8f5;
+      color: var(--teal);
+    }
+    .status-count.running strong { color: var(--teal); }
+    .status-count.waiting_review {
+      border-color: #e4d1a0;
+      background: #fff8e6;
+      color: #8a6512;
+    }
+    .status-count.waiting_review strong { color: #8a6512; }
+    .status-count.done {
+      border-color: #b7d7c4;
+      background: #f1f8f3;
+      color: var(--green);
+    }
+    .status-count.done strong { color: var(--green); }
+    .status-count.failed {
+      border-color: #e2b5a8;
+      background: #fff4f0;
+      color: var(--coral);
+    }
+    .status-count.failed strong { color: var(--coral); }
+    .status-count.cancelled {
+      border-color: var(--line);
+      background: #f4f1eb;
+      color: var(--muted);
+    }
     .locale-select {
       width: auto;
       min-width: 92px;
@@ -431,6 +500,24 @@
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
+    .task-eta {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 6px;
+      border: 1px solid #b7d7cc;
+      border-radius: 999px;
+      background: #f0f8f5;
+      color: var(--teal);
+      font-size: 11px;
+      line-height: 17px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .task-eta.pending {
+      border-color: var(--line);
+      background: #f7f4ed;
+      color: var(--muted);
+    }
     .task-kind {
       display: inline-flex;
       align-items: center;
@@ -563,6 +650,18 @@
     }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .process-panel .progress { margin: 16px 0 8px; }
+    .process-eta {
+      display: inline-flex;
+      align-items: center;
+      margin: 0 0 10px;
+      padding: 3px 9px;
+      border: 1px solid #b7d7cc;
+      border-radius: 999px;
+      background: #f0f8f5;
+      color: var(--teal);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
     .workbench {
       height: 100%;
       padding: 8px 12px 10px;
@@ -1158,6 +1257,12 @@
       border: 1px solid var(--line);
       text-decoration: none;
     }
+    @media (min-width: 901px) and (max-width: 1000px) {
+      header { gap: 8px; padding-left: 12px; padding-right: 12px; }
+      .task-status-summary { gap: 3px; }
+      .status-count { gap: 4px; padding: 2px 6px; }
+      .status-count .status-dot { display: none; }
+    }
     @media (max-width: 900px) {
       body { overflow: auto; }
       header {
@@ -1171,6 +1276,12 @@
         order: 3;
         flex: 1 0 100%;
         max-width: 100%;
+      }
+      .task-status-summary {
+        order: 2;
+        flex: 1 0 100%;
+        justify-content: flex-start;
+        padding: 1px 0;
       }
       main {
         height: auto;
@@ -1270,6 +1381,11 @@
       }
     }
     @media (max-width: 600px) {
+      .task-status-summary {
+        flex-wrap: wrap;
+        overflow-x: visible;
+        row-gap: 4px;
+      }
       .workbench { padding: 10px 8px 12px; }
       .group {
         margin-bottom: 10px;

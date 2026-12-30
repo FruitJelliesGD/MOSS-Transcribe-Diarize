@@ -285,6 +285,8 @@ class AppApiTest(unittest.TestCase):
             self.assertGreater(running["usage"]["tokens_per_sec"], 0)
             self.assertGreater(running["progress"], 0.4)
             self.assertLess(running["progress"], 0.55)
+            self.assertIsNotNone(running["eta_sec"])
+            self.assertGreater(running["eta_sec"], 0)
 
             runner.release.set()
             finished = {}
@@ -294,6 +296,7 @@ class AppApiTest(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertEqual(finished["status"], "waiting_review")
+            self.assertIsNone(finished["eta_sec"])
             self.assertEqual(finished["usage"]["generated_tokens"], 5)
             self.assertGreater(finished["usage"]["elapsed_sec"], 0)
             self.assertAlmostEqual(

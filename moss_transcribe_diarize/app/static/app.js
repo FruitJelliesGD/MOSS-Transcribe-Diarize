@@ -8,8 +8,19 @@ import {
 } from './i18n.js';
 
 const RUNNING_STATES = new Set(['queued', 'loading_model', 'preparing_audio', 'transcribing', 'merging', 'postprocessing', 'rendering']);
+const ETA_PENDING_STATES = new Set(['loading_model', 'preparing_audio', 'transcribing']);
+const ETA_ESTIMATE_STATES = new Set(['transcribing', 'merging', 'postprocessing']);
+const ETA_MIN_TRANSCRIBING_PROGRESS = 0.10;
 const EDIT_STATES = new Set(['waiting_review', 'rendering', 'done']);
 const TERMINAL_STATES = new Set(['waiting_review', 'done', 'failed', 'cancelled']);
+const TASK_STATUS_SUMMARY_GROUPS = [
+  { key: 'all', labelKey: 'jobs.summary.total' },
+  { key: 'running', labelKey: 'jobs.filter.running' },
+  { key: 'waiting_review', labelKey: 'status.waiting_review' },
+  { key: 'done', labelKey: 'status.done' },
+  { key: 'failed', labelKey: 'status.failed' },
+  { key: 'cancelled', labelKey: 'status.cancelled' },
+];
 const REQUEST_TIMEOUT_MS = 30 * 60 * 1000;
 const AUDIO_ONLY_EXTENSIONS = new Set([
   'aac', 'aif', 'aiff', 'amr', 'flac', 'm4a', 'mp3', 'oga', 'ogg', 'opus', 'wav', 'wma'
@@ -47,6 +58,7 @@ const runtimeEl = document.querySelector('#runtime');
 const modelSummaryEl = document.querySelector('#modelSummary');
 const jobListEl = document.querySelector('#jobList');
 const jobCountEl = document.querySelector('#jobCount');
+const taskStatusSummaryEl = document.querySelector('#taskStatusSummary');
 const taskControlsEl = document.querySelector('.task-controls');
 const jobSearchInput = document.querySelector('#jobSearch');
 const jobStatusFilter = document.querySelector('#jobStatusFilter');
@@ -57,6 +69,7 @@ const processNameEl = document.querySelector('#processName');
 const processMetaEl = document.querySelector('#processMeta');
 const processProgressEl = document.querySelector('#processProgress');
 const processBarEl = document.querySelector('#processBar');
+const processEtaEl = document.querySelector('#processEta');
 const processErrorEl = document.querySelector('#processError');
 const cancelUploadBtn = document.querySelector('#cancelUpload');
 const selectedNameEl = document.querySelector('#selectedName');
@@ -1010,16 +1023,31 @@ function formatCompactDuration(seconds) {
   return `${minutes}${t('duration.minutesShort')}${remainingSeconds ? `${remainingSeconds}${t('duration.secondsShort')}` : ''}`;
 }
 
-function jobDurationSeconds(job) {
+function jobElapsedSeconds(job) {
+  // Older servers may not report live elapsed_sec; derive it from the job
+  // timestamps so average speed and the ETA estimate still work.
   const usage = job && job.usage ? job.usage : {};
   const elapsed = usage.elapsed_sec == null ? job && job.elapsed_sec : usage.elapsed_sec;
   if (elapsed != null && Number.isFinite(Number(elapsed)) && Number(elapsed) >= 0) {
-    return Number(elapsed);
+    let value = Number(elapsed);
+    if (job && RUNNING_STATES.has(job.status)) {
+      const updated = jobTimestampMs(job.updated_at);
+      if (updated != null) value += Math.max(0, Date.now() - updated) / 1000;
+    }
+    return value;
   }
   const created = jobTimestampMs(job && job.created_at);
+  if (created == null) return null;
+  if (job && RUNNING_STATES.has(job.status)) {
+    return Math.max(0, Date.now() - created) / 1000;
+  }
   const updated = jobTimestampMs(job && job.updated_at);
-  if (created == null || updated == null || updated < created) return null;
+  if (updated == null || updated < created) return null;
   return (updated - created) / 1000;
+}
+
+function jobDurationSeconds(job) {
+  return jobElapsedSeconds(job);
 }
 
 function jobAverageTokenSpeed(job) {
@@ -1032,11 +1060,7 @@ function jobAverageTokenSpeed(job) {
   if (rawTokens == null) return null;
   const tokens = Number(rawTokens);
   if (!Number.isFinite(tokens) || tokens < 0) return null;
-  const rawElapsed = usage.elapsed_sec == null ? job && job.elapsed_sec : usage.elapsed_sec;
-  let elapsed = Number(rawElapsed);
-  if ((!Number.isFinite(elapsed) || elapsed <= 0) && job && !RUNNING_STATES.has(job.status)) {
-    elapsed = Number(jobDurationSeconds(job));
-  }
+  const elapsed = Number(jobElapsedSeconds(job));
   if (!Number.isFinite(elapsed) || elapsed <= 0) return null;
   return tokens / elapsed;
 }
@@ -1054,6 +1078,48 @@ function formatTokenSpeed(speed) {
 function jobProgressPercent(job) {
   const value = Number(job && job.progress);
   return Math.round(Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0)) * 100);
+}
+
+function jobRemainingSeconds(job) {
+  if (!job || !RUNNING_STATES.has(job.status)) return null;
+  if (job.eta_sec != null) {
+    const value = Number(job.eta_sec);
+    if (Number.isFinite(value) && value >= 0) return value;
+  }
+  return estimateJobRemainingSeconds(job);
+}
+
+function estimateJobRemainingSeconds(job) {
+  if (!job || !ETA_ESTIMATE_STATES.has(job.status)) return null;
+  const progress = Number(job.progress);
+  if (!Number.isFinite(progress) || progress <= 0) return null;
+  if (progress >= 1) return 0;
+  if (job.status === 'transcribing' && progress <= ETA_MIN_TRANSCRIBING_PROGRESS) return null;
+  const elapsed = Number(jobElapsedSeconds(job));
+  if (!Number.isFinite(elapsed) || elapsed <= 0) return null;
+  const remaining = elapsed * (1 - progress) / progress;
+  return Number.isFinite(remaining) && remaining >= 0 ? remaining : null;
+}
+
+function jobEtaMeta(job) {
+  const remainingSeconds = jobRemainingSeconds(job);
+  if (remainingSeconds != null) {
+    return {
+      state: 'ready',
+      seconds: remainingSeconds,
+      text: t('jobs.etaShort', { duration: formatCompactDuration(remainingSeconds) }),
+      title: t('jobs.etaTitle'),
+    };
+  }
+  if (RUNNING_STATES.has(job.status) && ETA_PENDING_STATES.has(job.status)) {
+    return {
+      state: 'pending',
+      seconds: null,
+      text: t('jobs.etaPending'),
+      title: t('jobs.etaPendingTitle'),
+    };
+  }
+  return null;
 }
 
 function sortedVisibleJobs() {
@@ -1083,10 +1149,42 @@ function sortedVisibleJobs() {
   return indexed.map(({ job }) => job);
 }
 
+function taskStatusCounts() {
+  const counts = Object.fromEntries(TASK_STATUS_SUMMARY_GROUPS.map((group) => [group.key, 0]));
+  counts.all = jobs.length;
+  for (const job of jobs) {
+    if (RUNNING_STATES.has(job.status)) {
+      counts.running += 1;
+    } else if (Object.prototype.hasOwnProperty.call(counts, job.status) && job.status !== 'all') {
+      counts[job.status] += 1;
+    }
+  }
+  return counts;
+}
+
+function renderTaskStatusSummary() {
+  if (!taskStatusSummaryEl) return;
+  const counts = taskStatusCounts();
+  taskStatusSummaryEl.innerHTML = TASK_STATUS_SUMMARY_GROUPS.filter((group) => counts[group.key] > 0).map((group) => {
+    const label = t(group.labelKey);
+    const count = counts[group.key];
+    const accessibleLabel = tp('jobs.summary.itemTitle', count, { status: label });
+    return `
+      <span
+        class="status-count ${group.key}"
+        role="listitem"
+        data-status-count="${group.key}"
+        title="${escapeHtml(accessibleLabel)}"
+        aria-label="${escapeHtml(accessibleLabel)}"
+      ><span class="status-dot" aria-hidden="true"></span><span>${escapeHtml(label)}</span><strong>${count}</strong></span>`;
+  }).join('');
+}
+
 function renderJobList() {
   const query = normalizedJobSearch(jobSearchInput.value);
   const statusFilter = jobStatusFilter.value || 'all';
   const sortMode = jobSortSelect.value || 'updated_desc';
+  renderTaskStatusSummary();
   taskControlsEl.classList.toggle(
     'is-hidden',
     jobs.length <= 3 && !query && statusFilter === 'all' && sortMode === 'updated_desc'
@@ -1125,6 +1223,7 @@ function renderJobList() {
     const tokenSpeed = jobAverageTokenSpeed(job);
     const tokenSpeedText = formatTokenSpeed(tokenSpeed);
     const showTokenSpeed = tokenSpeedText !== '' || RUNNING_STATES.has(job.status);
+    const etaMeta = jobEtaMeta(job);
     const metaParts = [];
     if (kindLabel) {
       metaParts.push(`<span class="task-kind">${escapeHtml(kindLabel)}</span>`);
@@ -1134,6 +1233,11 @@ function renderJobList() {
     }
     if (duration) {
       metaParts.push(`<span>${escapeHtml(t('jobs.durationShort', { duration }))}</span>`);
+    }
+    if (etaMeta) {
+      metaParts.push(
+        `<span class="task-eta${etaMeta.state === 'pending' ? ' pending' : ''}" title="${escapeHtml(etaMeta.title)}">${escapeHtml(etaMeta.text)}</span>`
+      );
     }
     if (showTokenSpeed) {
       const speedText = tokenSpeedText
@@ -1151,6 +1255,7 @@ function renderJobList() {
       t('jobs.createdTime', { time: exactCreated }),
       t('jobs.updatedTime', { time: exactUpdated }),
       fullDuration ? t('jobs.processingDuration', { duration: fullDuration }) : '',
+      etaMeta ? t('jobs.etaTitle') : '',
       tokenUsageSummary(job),
       job.error ? localizedJobError(job.error) : '',
     ].filter(Boolean).join('\n');
@@ -1453,6 +1558,26 @@ function showProcessing(job) {
   processMetaEl.textContent = job.status === 'cancelled'
     ? t('processing.cancelledDetail')
     : t('processing.summary', { percent, detail: jobSummary(job) });
+  const remainingSeconds = jobRemainingSeconds(job);
+  if (!running) {
+    processEtaEl.textContent = '';
+    processEtaEl.title = '';
+    processEtaEl.classList.add('is-hidden');
+  } else if (remainingSeconds != null) {
+    processEtaEl.textContent = t('processing.eta', {
+      duration: formatDuration(remainingSeconds),
+    });
+    processEtaEl.title = t('jobs.etaTitle');
+    processEtaEl.classList.remove('is-hidden');
+  } else if (ETA_PENDING_STATES.has(job.status)) {
+    processEtaEl.textContent = t('processing.etaPending');
+    processEtaEl.title = t('jobs.etaPendingTitle');
+    processEtaEl.classList.remove('is-hidden');
+  } else {
+    processEtaEl.textContent = '';
+    processEtaEl.title = '';
+    processEtaEl.classList.add('is-hidden');
+  }
   setProcessProgress(percent);
   processErrorEl.textContent = job.status === 'cancelled'
     ? ''

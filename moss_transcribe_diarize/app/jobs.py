@@ -40,6 +40,8 @@ RUNNING_STATES = {
     "postprocessing",
     "rendering",
 }
+ETA_ESTIMATE_STATES = {"transcribing", "merging", "postprocessing"}
+ETA_MIN_TRANSCRIBING_PROGRESS = 0.10
 DOWNLOAD_SUFFIXES = {
     "json": ".json",
     "segments": ".json",
@@ -58,6 +60,42 @@ def _download_stem(media_name: str) -> str:
         for char in stem
     ).rstrip(" .")
     return cleaned or "subtitle"
+
+
+def estimate_remaining_seconds(job: JobRecord, *, now: float | None = None) -> float | None:
+    """Estimate remaining time from stage progress and live elapsed time.
+
+    The overall progress value already follows the relative cost of the task
+    stages, so a linear extrapolation is the best available estimate. Stages
+    without a reliable progress signal (queued/model loading/audio preparation
+    and video rendering) deliberately return ``None`` instead of a misleading
+    number.
+    """
+    if job.status not in ETA_ESTIMATE_STATES:
+        return None
+    try:
+        progress = float(job.progress)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(progress) or progress <= 0.0:
+        return None
+    if progress >= 1.0:
+        return 0.0
+    if job.status == "transcribing" and progress <= ETA_MIN_TRANSCRIBING_PROGRESS:
+        return None
+    if job.elapsed_sec is None:
+        return None
+    try:
+        elapsed = float(job.elapsed_sec)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(elapsed) or elapsed <= 0.0:
+        return None
+    current = time.time() if now is None else now
+    updated_at = float(job.updated_at or current)
+    elapsed += max(0.0, current - updated_at)
+    remaining = elapsed * (1.0 - progress) / progress
+    return remaining if math.isfinite(remaining) and remaining >= 0.0 else None
 
 
 class JobManagerError(Exception):
@@ -128,6 +166,7 @@ class JobRecord:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data["eta_sec"] = estimate_remaining_seconds(self)
         data["inference"] = {
             "prompt": self.inference_prompt,
             "max_length": self.max_length,
