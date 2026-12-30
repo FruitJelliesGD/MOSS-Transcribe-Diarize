@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import threading
 import tempfile
 import time
@@ -16,7 +17,7 @@ from moss_transcribe_diarize.app.model_runner import TranscriptionResult
 FASTAPI_AVAILABLE = importlib.util.find_spec("fastapi") is not None
 
 
-def wav_bytes(seconds: float = 0.3, *, rate: int = 16000) -> bytes:
+def wav_bytes(seconds: float = 2.0, *, rate: int = 16000) -> bytes:
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as writer:
         writer.setnchannels(1)
@@ -249,6 +250,7 @@ class AppApiTest(unittest.TestCase):
                 ("0", "0", "invalid_window_seconds"),
                 ("10", "10", "invalid_overlap_seconds"),
                 ("10", "-1", "invalid_overlap_seconds"),
+                ("10", "5.1", "invalid_overlap_seconds"),
             ]:
                 with self.subTest(window=window, overlap=overlap):
                     response = client.post(
@@ -258,6 +260,44 @@ class AppApiTest(unittest.TestCase):
                     )
                     self.assertEqual(response.status_code, 400)
                     self.assertEqual(response.json()["code"], code)
+
+    def test_legacy_job_inherits_current_defaults_and_orphaned_workdir_is_removed(self):
+        from moss_transcribe_diarize.app.jobs import JobManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = JobManager(
+                tmpdir,
+                FakeRunner(),
+                prompt="prompt",
+                max_length=131072,
+                max_new_tokens=16,
+                window_seconds=60,
+                overlap_seconds=10,
+            )
+            job, _ = manager.create_job_for_upload("legacy.wav")
+            data = json.loads(job.job_path.read_text(encoding="utf-8"))
+            data["status"] = "transcribing"
+            for key in ("window_seconds", "overlap_seconds"):
+                data.pop(key, None)
+                data["inference"].pop(key, None)
+            job.job_path.write_text(json.dumps(data), encoding="utf-8")
+            leftover = Path(job.job_dir) / "mtd-longform-crashed"
+            leftover.mkdir()
+            (leftover / "canonical.wav").write_bytes(b"partial")
+
+            reloaded = JobManager(
+                tmpdir,
+                FakeRunner(),
+                prompt="prompt",
+                max_length=131072,
+                max_new_tokens=16,
+                window_seconds=60,
+                overlap_seconds=10,
+            ).get_job(job.id)
+            self.assertEqual(reloaded.status, "failed")
+            self.assertEqual(reloaded.window_seconds, 60)
+            self.assertEqual(reloaded.overlap_seconds, 10)
+            self.assertFalse(leftover.exists())
 
 
 if __name__ == "__main__":

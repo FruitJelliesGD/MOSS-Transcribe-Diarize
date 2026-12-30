@@ -122,9 +122,17 @@ class JobRecord:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "JobRecord":
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        default_window_seconds: float = 180.0,
+        default_overlap_seconds: float = 30.0,
+    ) -> "JobRecord":
         inference = data.get("inference") or {}
         temperature = data.get("temperature", inference.get("temperature"))
+        window_seconds = data.get("window_seconds", inference.get("window_seconds"))
+        overlap_seconds = data.get("overlap_seconds", inference.get("overlap_seconds"))
         return cls(
             id=str(data["id"]),
             status=str(data.get("status") or "failed"),
@@ -145,8 +153,8 @@ class JobRecord:
             generated_tokens=data.get("generated_tokens"),
             elapsed_sec=data.get("elapsed_sec"),
             subtitle_style=dict(data.get("subtitle_style") or {}),
-            window_seconds=float(data.get("window_seconds") or 180.0),
-            overlap_seconds=float(data.get("overlap_seconds", 30.0)),
+            window_seconds=float(default_window_seconds if window_seconds is None else window_seconds),
+            overlap_seconds=float(default_overlap_seconds if overlap_seconds is None else overlap_seconds),
             windows_total=data.get("windows_total"),
             windows_completed=data.get("windows_completed"),
             attempts=data.get("attempts"),
@@ -397,7 +405,11 @@ class JobManager:
         for path in sorted(self.runs_dir.glob("*/job.json")):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                job = JobRecord.from_dict(data)
+                job = JobRecord.from_dict(
+                    data,
+                    default_window_seconds=self.window_seconds,
+                    default_overlap_seconds=self.overlap_seconds,
+                )
                 if not job.job_dir:
                     job.job_dir = str(path.parent)
                 if job.status in {"queued", "loading_model", "preparing_audio", "transcribing", "merging", "postprocessing", "rendering"}:
@@ -406,12 +418,14 @@ class JobManager:
                     job.error = "Interrupted by previous server shutdown."
                     job.updated_at = time.time()
                     self._save_job(job)
+                    self._cleanup_longform_workdirs(job)
                 self._jobs[job.id] = job
             except Exception:
                 continue
 
     def _process_job(self, job: JobRecord) -> None:
         try:
+            self._cleanup_longform_workdirs(job)
             def update(status: str, progress: float | None, generated_tokens: int | None = None) -> None:
                 if status == "transcribing" and job.generated_tokens is None:
                     job.generated_tokens = 0
@@ -542,11 +556,11 @@ class JobManager:
         if (
             not math.isfinite(overlap_seconds_value)
             or overlap_seconds_value < 0
-            or overlap_seconds_value >= window_seconds_value
+            or overlap_seconds_value > window_seconds_value / 2.0
         ):
             raise JobManagerError(
                 "invalid_overlap_seconds",
-                "overlap_seconds must be non-negative and smaller than window_seconds.",
+                "overlap_seconds must be non-negative and no more than half of window_seconds.",
             )
 
         return {
@@ -575,3 +589,11 @@ class JobManager:
             return False
         self._progress_save_times[job_id] = now
         return True
+
+    @staticmethod
+    def _cleanup_longform_workdirs(job: JobRecord) -> None:
+        if not job.job_dir:
+            return
+        for child in Path(job.job_dir).glob("mtd-longform-*"):
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)

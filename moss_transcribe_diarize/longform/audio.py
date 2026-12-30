@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import math
 import tempfile
 import wave
 from dataclasses import dataclass
@@ -180,3 +181,40 @@ def copy_audio_range(
                     raise AudioSpoolError("Canonical WAV ended before its declared frame count.")
                 writer.writeframesraw(block)
     return destination
+
+
+def has_audio_signal(
+    source: str | Path,
+    start_frame: int,
+    end_frame: int,
+    *,
+    threshold: float = 0.002,
+    block_seconds: float = 0.2,
+) -> bool:
+    """Return whether a WAV range contains energy above a quiet-room floor.
+
+    The scan is streaming and checks short blocks, so one loud syllable in a
+    long window is enough. This is deliberately only used to distinguish an
+    empty model response from usable input; it is not a speech detector.
+    """
+
+    if end_frame <= start_frame:
+        return False
+    with wave.open(str(source), "rb") as reader:
+        if reader.getnchannels() != 1 or reader.getsampwidth() != 2:
+            raise AudioSpoolError("Signal detection expects canonical 16-bit mono audio.")
+        reader.setpos(start_frame)
+        block_frames = max(1, int(round(reader.getframerate() * block_seconds)))
+        # int16 full scale is 32768, so threshold is a normalized RMS value.
+        threshold_value = threshold * 32768.0
+        while reader.tell() < end_frame:
+            data = reader.readframes(min(end_frame - reader.tell(), block_frames))
+            if not data:
+                break
+            usable = len(data) - (len(data) % 2)
+            samples = memoryview(data)[:usable].cast("h")
+            if samples:
+                mean_square = sum(value * value for value in samples) / len(samples)
+                if math.sqrt(mean_square) >= threshold_value:
+                    return True
+    return False

@@ -40,7 +40,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-new-tokens", type=int, default=4096, help="Output token budget for each analysis window.")
     parser.add_argument("--max-len", type=int, default=131072, help="Input plus output context limit for each analysis window.")
     parser.add_argument("--window-seconds", type=float, default=180.0, help="Maximum audio duration per model call.")
-    parser.add_argument("--overlap-seconds", type=float, default=30.0, help="Overlap between adjacent windows for speaker and boundary reconciliation.")
+    parser.add_argument("--overlap-seconds", type=float, default=30.0, help="Minimum overlap between adjacent windows; cannot exceed half a window.")
     parser.add_argument("--decoding", choices=["greedy", "sample"], default="greedy")
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--render", action="store_true", help="Burn subtitle.ass into output.mp4 with FFmpeg.")

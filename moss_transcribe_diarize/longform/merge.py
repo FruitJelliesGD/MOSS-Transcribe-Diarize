@@ -84,7 +84,14 @@ def _same_utterance(left: _Candidate, right: _Candidate) -> bool:
     overlap = min(left.end, right.end) - max(left.start, right.start)
     if overlap < -0.5:
         return False
-    return _similar_text(left.text, right.text)
+    if _similar_text(left.text, right.text):
+        return True
+    # The same speech can be transcribed slightly differently with a different
+    # left/right context. A single speaker cannot produce two long overlapping
+    # turns, so high temporal overlap is duplicate evidence even when wording
+    # changes. Keep the stronger transcript instead of emitting both.
+    shorter = min(left.end - left.start, right.end - right.start)
+    return overlap > 0 and shorter > 0 and overlap / shorter >= 0.65
 
 
 def _assign_global_speakers(windows: list[WindowTranscript]) -> list[list[tuple[TranscriptSegment, int]]]:

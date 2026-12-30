@@ -3,23 +3,24 @@ from __future__ import annotations
 import tempfile
 import unittest
 import wave
+import struct
 from pathlib import Path
 
 from moss_transcribe_diarize.app.model_runner import TranscriptionResult
-from moss_transcribe_diarize.longform.audio import copy_audio_range, decode_audio_to_wav
+from moss_transcribe_diarize.longform.audio import copy_audio_range, decode_audio_to_wav, has_audio_signal
 from moss_transcribe_diarize.longform.merge import WindowTranscript, assemble_window_transcripts
 from moss_transcribe_diarize.longform.service import LongformError, LongformOptions, LongformTranscriber
 from moss_transcribe_diarize.transcript_parser import TranscriptSegment, TranscriptStreamParser
 
 
-def make_wav(path: str | Path, seconds: float, *, rate: int = 16000) -> Path:
+def make_wav(path: str | Path, seconds: float, *, rate: int = 16000, amplitude: int = 1000) -> Path:
     path = Path(path)
     frames = int(round(seconds * rate))
     with wave.open(str(path), "wb") as writer:
         writer.setnchannels(1)
         writer.setsampwidth(2)
         writer.setframerate(rate)
-        block = b"\x01\x00" * 4096
+        block = struct.pack("<h", amplitude) * 4096
         remaining = frames
         while remaining:
             count = min(remaining, 4096)
@@ -89,6 +90,13 @@ class AudioSpoolTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(Exception):
                 decode_audio_to_wav(Path(tmp) / "missing.wav", Path(tmp) / "out.wav")
+
+    def test_signal_detection_distinguishes_digital_silence_from_speech_energy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            silent = decode_audio_to_wav(make_wav(Path(tmp) / "silent.wav", 0.1, amplitude=0), Path(tmp) / "s.wav")
+            audible = decode_audio_to_wav(make_wav(Path(tmp) / "audible.wav", 0.1), Path(tmp) / "a.wav")
+            self.assertFalse(has_audio_signal(silent.path, 0, silent.frames))
+            self.assertTrue(has_audio_signal(audible.path, 0, audible.frames))
 
 
 class LongformServiceTest(unittest.TestCase):
@@ -165,6 +173,86 @@ class LongformServiceTest(unittest.TestCase):
             transcribed = service.transcribe(source)
             self.assertGreater(transcribed.attempts, transcribed.windows_total)
             self.assertIn("ok", transcribed.text)
+
+    def test_non_silent_empty_window_is_retried_then_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = make_wav(Path(tmp) / "input.wav", 1.5)
+            runner = FakeWindowRunner(lambda *_: result(""))
+            service = LongformTranscriber(
+                runner,
+                options=LongformOptions(window_seconds=1.0, overlap_seconds=0.2),
+                workspace=tmp,
+            )
+            with self.assertRaisesRegex(LongformError, "empty transcript"):
+                service.transcribe(source)
+            self.assertEqual(len(runner.calls), 2)
+
+    def test_digitally_silent_windows_may_complete_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = make_wav(Path(tmp) / "silent.wav", 1.5, amplitude=0)
+            runner = FakeWindowRunner(lambda *_: result(""))
+            service = LongformTranscriber(
+                runner,
+                options=LongformOptions(window_seconds=1.0, overlap_seconds=0.2),
+                workspace=tmp,
+            )
+            transcribed = service.transcribe(source)
+            self.assertEqual(transcribed.text, "")
+            self.assertEqual(transcribed.windows_completed, 2)
+
+    def test_single_window_invalid_text_fails_and_audio_metadata_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = make_wav(Path(tmp) / "input.wav", 0.5)
+            invalid = FakeWindowRunner(lambda *_: result("not a timed transcript"))
+            service = LongformTranscriber(
+                invalid,
+                options=LongformOptions(window_seconds=1.0, overlap_seconds=0.2),
+                workspace=tmp,
+            )
+            with self.assertRaises(LongformError):
+                service.transcribe(source)
+            self.assertEqual(len(invalid.calls), 2)
+
+            valid = FakeWindowRunner()
+            transcribed = LongformTranscriber(
+                valid,
+                options=LongformOptions(window_seconds=1.0, overlap_seconds=0.2),
+                workspace=tmp,
+            ).transcribe(source)
+            self.assertEqual(transcribed.audio, str(source))
+            self.assertTrue(Path(transcribed.audio).exists())
+
+    def test_repeated_unknown_finish_reason_is_not_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = make_wav(Path(tmp) / "input.wav", 0.5)
+            runner = FakeWindowRunner(lambda *_: result("[0.1][S01]maybe[0.2]", finish="unknown"))
+            service = LongformTranscriber(runner, workspace=tmp)
+            with self.assertRaisesRegex(LongformError, "finish_reason"):
+                service.transcribe(source)
+
+    def test_window_plan_has_at_least_requested_overlap_with_a_bounded_window_count(self):
+        service = LongformTranscriber(FakeWindowRunner())
+        rate = 16000
+        windows = service._plan(360 * rate, 180 * rate, 30 * rate)
+        starts = [window.start_frame // rate for window in windows]
+        self.assertEqual(starts, [0, 90, 180])
+        self.assertTrue(all(window.end_frame - window.start_frame == 180 * rate for window in windows))
+        overlaps = [windows[index].end_frame - windows[index + 1].start_frame for index in range(len(windows) - 1)]
+        self.assertTrue(all(overlap >= 30 * rate for overlap in overlaps))
+        near_window = service._plan(181 * rate, 180 * rate, 30 * rate)
+        self.assertEqual([window.start_frame // rate for window in near_window], [0, 1])
+        capped = service._plan(360 * rate, 180 * rate, 90 * rate)
+        self.assertEqual(len(capped), 3)
+        with self.assertRaises(ValueError):
+            LongformOptions(window_seconds=180, overlap_seconds=91)
+
+    def test_parse_rejects_ghost_start_and_clamps_an_edge_end(self):
+        with self.assertRaises(LongformError):
+            LongformTranscriber._parse_result("[180.1][S01]ghost[180.4]", 180.0)
+        parsed = LongformTranscriber._parse_result("[179.9][S01]kept[180.4]", 180.0)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0].end, 180.0)
+        self.assertEqual(parsed[0].text, "kept")
 
 
 class MergeTest(unittest.TestCase):
@@ -254,6 +342,32 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(combined.lower().count("turnips and carrots and"), 1)
         self.assertIn("bruised potatoes", combined)
         self.assertEqual(merged[1].start, merged[0].end)
+
+    def test_high_time_overlap_keeps_one_view_even_when_asr_wording_changes(self):
+        first = self.window(
+            0,
+            0,
+            12,
+            [
+                (6, 10, "S01", "we can start the deployment now"),
+                (11.0, 11.5, "S01", "bridge words for speaker evidence"),
+            ],
+            media_end=17,
+        )
+        second = self.window(
+            1,
+            5,
+            17,
+            [
+                (6.0, 6.5, "S01", "bridge words for speaker evidence"),
+                (2, 6, "S01", "let us begin the production rollout immediately"),
+            ],
+            media_end=17,
+        )
+        merged = assemble_window_transcripts([first, second])
+        deployment = [segment for segment in merged if "deploy" in segment.text or "rollout" in segment.text]
+        self.assertEqual(len(deployment), 1)
+        self.assertEqual(deployment[0].speaker, "S01")
 
 
 class BoundaryParserTest(unittest.TestCase):

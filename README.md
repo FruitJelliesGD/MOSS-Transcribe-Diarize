@@ -452,7 +452,7 @@ mtd-subtitle /path/to/input.mp4 \
 
 ### Long videos and the GPU-memory budget
 
-`mtd-subtitle` and `mtd-subtitle-web` now decode media incrementally to disk and feed the model finite windows instead of one full recording. A call receives at most 180 seconds by default, adjacent windows overlap for 30 seconds, each call can output at most 4096 tokens, and calls run one at a time. With a fixed configuration, peak GPU memory depends on **the model weights plus one window**, not on video duration. The weights themselves must still fit on the GPU.
+`mtd-subtitle` and `mtd-subtitle-web` now decode media incrementally to disk and feed the model finite windows instead of one full recording. A call receives at most 180 seconds by default, adjacent windows overlap by at least 30 seconds, each call can output at most 4096 tokens, and calls run one at a time. With a fixed configuration, **GPU and audio working memory** depend on the model weights plus one window, not on video duration. The weights themselves must still fit on the GPU.
 
 ```bash
 mtd-subtitle /path/to/long-lecture.mp4 \
@@ -462,11 +462,11 @@ mtd-subtitle /path/to/long-lecture.mp4 \
 ```
 
 - `--window-seconds` caps the audio in one model call and is the main GPU-memory control. Smaller windows use less memory.
-- `--overlap-seconds` keeps context across window boundaries. The overlap is used to de-duplicate stitched text, replace a sentence cut off at a window edge, and align local speaker labels with adjacent windows. Local labels without sufficient overlap evidence are kept as new identities rather than guessed to be the same person; they can be renamed in the Web editor.
-- `--max-new-tokens` and `--max-len` are **per-window** budgets, not totals for the whole video. The HF backend enforces both input and output sides; for vLLM, the deployed server controls its context limit. If a window reaches its output or context limit, its partial result is discarded and the window is split and retried. If it still cannot fit at the smallest window, the job fails explicitly instead of marking incomplete subtitles as finished.
+- `--overlap-seconds` is the minimum overlap and cannot exceed half of the window. Full-width windows are spread evenly across the media, so actual adjacent overlap can be larger than requested (especially for media just longer than one window); the half-window cap bounds the number of windows. The overlap is used to de-duplicate stitched text, replace a sentence cut off at a window edge, and align local speaker labels with adjacent windows. Local labels without sufficient overlap evidence are kept as new identities rather than guessed to be the same person; they can be renamed in the Web editor.
+- `--max-new-tokens` and `--max-len` are **per-window** budgets, not totals for the whole video. The HF backend enforces both input and output sides; for vLLM, the deployed server controls its context limit. If a window reaches its output or context limit, its partial result is discarded and the window is split and retried. If it still cannot fit at the smallest window, the job fails explicitly instead of marking incomplete subtitles as finished. An empty response for a non-silent window is retried and then fails; only a silent window may complete empty. vLLM must return an explicit `finish_reason`; a missing reason fails the job instead of assuming completion.
 - The Web app exposes seconds per window and overlap in its inference settings. These values are saved with the job and reused by rerun.
 
-The canonical mono 16 kHz PCM spool takes about 115 MB per hour of media; subtitles and transcript files also grow with duration, but do not consume GPU memory. Temporary windows, the canonical spool, and retry files are removed when the job ends. The vLLM backend uses the same window coordinator and only uploads one bounded window at a time.
+The canonical mono 16 kHz PCM spool takes about 115 MB per hour of media. Host-memory transcript text, segments and merge metadata still grow with the amount of speech; **not every kind of memory is duration-independent**. Temporary windows, the canonical spool, and retry files are removed on normal or failed exit; leftovers from a killed process are cleaned when the interrupted job is loaded. The vLLM backend uses the same window coordinator and only uploads one bounded window at a time.
 
 ## Citation
 

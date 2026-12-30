@@ -9,7 +9,7 @@ from pathlib import Path
 from moss_transcribe_diarize.inference_utils import DEFAULT_PROMPT
 from moss_transcribe_diarize.transcript_parser import TranscriptSegment, TranscriptStreamParser
 
-from .audio import SAMPLING_RATE, copy_audio_range, decode_audio_to_wav
+from .audio import SAMPLING_RATE, copy_audio_range, decode_audio_to_wav, has_audio_signal
 from .merge import WindowTranscript, assemble_window_transcripts, transcript_text
 
 
@@ -26,8 +26,12 @@ class LongformOptions:
     def __post_init__(self) -> None:
         if not math.isfinite(self.window_seconds) or self.window_seconds <= 0:
             raise ValueError("window_seconds must be greater than zero.")
-        if not math.isfinite(self.overlap_seconds) or self.overlap_seconds < 0 or self.overlap_seconds >= self.window_seconds:
-            raise ValueError("overlap_seconds must be non-negative and smaller than window_seconds.")
+        if (
+            not math.isfinite(self.overlap_seconds)
+            or self.overlap_seconds < 0
+            or self.overlap_seconds > self.window_seconds / 2.0
+        ):
+            raise ValueError("overlap_seconds must be non-negative and no more than half of window_seconds.")
         if self.max_new_tokens <= 0:
             raise ValueError("max_new_tokens must be greater than zero.")
 
@@ -66,7 +70,9 @@ class LongformTranscriber:
 
     Only one window is materialized for the model at a time. A backend call never
     receives the original long media file or more than ``window_seconds`` of
-    audio. Duration only increases disk use and output metadata.
+    audio. GPU working memory and audio buffers therefore do not grow with media
+    duration. Decoded audio and temporary windows live on disk; transcript text,
+    parsed segments and merge metadata still grow with the amount of speech.
     """
 
     minimum_split_seconds = 15.0
@@ -134,7 +140,7 @@ class LongformTranscriber:
 
                 return callback
 
-            def invoke(window: _Window, attempt: int, validate: bool) -> tuple[_Outcome | list[_Outcome], bool]:
+            def invoke(window: _Window, attempt: int) -> _Outcome | list[_Outcome]:
                 nonlocal attempts, prompt_tokens, generated_tokens, all_attempt_tokens
                 window_start = window.start_frame / float(rate)
                 window_end = window.end_frame / float(rate)
@@ -158,7 +164,7 @@ class LongformTranscriber:
                         for marker in ("max_length", "maximum context length", "context length", "prompt is too long")
                     )
                     if context_error:
-                        return self._split(window, invoke=invoke), True
+                        return self._split(window, invoke=invoke)
                     raise
                 finally:
                     audio_path.unlink(missing_ok=True)
@@ -170,13 +176,27 @@ class LongformTranscriber:
                 if getattr(result, "finish_reason", None) is None:
                     hit_limit = int(result.generated_tokens or 0) >= options.max_new_tokens
                 if hit_limit:
-                    return self._split(window, invoke=invoke), True
+                    return self._split(window, invoke=invoke)
+
+                finish_reason = getattr(result, "finish_reason", None)
+                if finish_reason not in {"stop", "length"}:
+                    raise LongformError(
+                        "The backend did not report a verifiable finish_reason; "
+                        "cannot confirm that the window output is complete."
+                    )
 
                 try:
-                    segments = self._parse_result(result.text, window_end - window_start) if validate else None
+                    has_signal = True
+                    if not (result.text or "").strip():
+                        has_signal = has_audio_signal(
+                            spool.path, window.start_frame, window.end_frame
+                        )
+                    segments = self._parse_result(
+                        result.text, window_end - window_start, has_signal=has_signal
+                    )
                 except LongformError:
                     if attempt == 0:
-                        return invoke(window, 1, validate)
+                        return invoke(window, 1)
                     raise
                 covered.append((window_start, window_end))
                 report(
@@ -184,11 +204,11 @@ class LongformTranscriber:
                     0.05 + 0.77 * min(1.0, completed_seconds() / max(total_seconds, 1e-9)),
                     all_attempt_tokens,
                 )
-                return _Outcome(window=window, result=result, segments=segments), False
+                return _Outcome(window=window, result=result, segments=segments)
 
             outcomes: list[_Outcome] = []
             for window in initial:
-                value, _ = invoke(window, 0, validate=len(initial) > 1)
+                value = invoke(window, 0)
                 if isinstance(value, list):
                     outcomes.extend(value)
                 else:
@@ -201,6 +221,7 @@ class LongformTranscriber:
                 return replace(
                     original,
                     elapsed_sec=time.time() - started,
+                    audio=str(Path(media_path).expanduser()),
                     windows_total=1,
                     windows_completed=1,
                     attempts=attempts,
@@ -240,10 +261,10 @@ class LongformTranscriber:
         maximum_stride = window - overlap
         if maximum_stride <= 0:
             raise LongformError("window_seconds must be greater than overlap_seconds.")
-        # Spread full-width windows across the media instead of leaving a tiny
-        # final window that would be decoded with very little context. Every
-        # window has the same duration (except a single short media) and the
-        # spacing is never larger than the requested overlap permits.
+        # Spread full-width windows across the media so a near-window final
+        # shift does not create two almost identical windows at the tail. The
+        # configured value is therefore a minimum overlap: actual overlap is
+        # equal or larger and is capped by requiring overlap <= window / 2.
         span = total - window
         gaps = (span + maximum_stride - 1) // maximum_stride
         count = gaps + 1
@@ -266,7 +287,7 @@ class LongformTranscriber:
         right = _Window(midpoint - overlap // 2, window.end_frame, window.depth + 1)
         outcomes: list[_Outcome] = []
         for child in (left, right):
-            value, _ = invoke(child, 0, True)
+            value = invoke(child, 0)
             if isinstance(value, list):
                 outcomes.extend(value)
             else:
@@ -274,18 +295,33 @@ class LongformTranscriber:
         return outcomes
 
     @staticmethod
-    def _parse_result(text: str, duration: float) -> list[TranscriptSegment]:
+    def _parse_result(text: str, duration: float, *, has_signal: bool = True) -> list[TranscriptSegment]:
         stripped = (text or "").strip()
         if not stripped:
+            if has_signal:
+                raise LongformError(
+                    "The model returned an empty transcript for a non-silent window."
+                )
             return []
         parser = TranscriptStreamParser()
         segments = parser.feed(text)
         segments.extend(parser.close(allow_incomplete_end=True, end_time=duration))
         if not segments:
             raise LongformError("The model returned text that is not a complete timestamped, diarized transcript.")
+        normalized: list[TranscriptSegment] = []
         for segment in segments:
-            if segment.start < 0 or segment.end > duration + 0.75:
+            if segment.start < 0 or segment.start >= duration - 1e-6:
                 raise LongformError(
                     f"The model returned timestamps outside its {duration:.1f}s window."
                 )
-        return segments
+            end = segment.end
+            if end > duration:
+                if end > duration + 0.75:
+                    raise LongformError(
+                        f"The model returned timestamps outside its {duration:.1f}s window."
+                    )
+                # Timestamp rounding at a window edge must not cause the
+                # already-transcribed text to be discarded during merging.
+                end = duration
+            normalized.append(replace(segment, end=end))
+        return normalized
