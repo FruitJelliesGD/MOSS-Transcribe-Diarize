@@ -1,0 +1,1 @@
+.\.venv\Scripts\mtd-subtitle-web.exe --host 0.0.0.0 --port 7860
