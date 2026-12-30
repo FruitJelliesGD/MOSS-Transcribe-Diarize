@@ -188,14 +188,28 @@
                 </div>
               </div>
               <div class="preview-controls" role="group" data-i18n-aria-label="preview.controls">
-                <button id="togglePlayback" class="small ghost" type="button" data-i18n="preview.play">播放</button>
-                <button id="seekBack" class="small ghost" type="button" data-i18n="preview.seekBack">后退 5 秒</button>
-                <button id="seekForward" class="small ghost" type="button" data-i18n="preview.seekForward">前进 5 秒</button>
-                <button id="toggleMute" class="small ghost" type="button" data-i18n="preview.mute">静音</button>
+                <button id="togglePlayback" class="icon-button" type="button" aria-label="播放" title="播放">
+                  <svg class="icon icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                  <svg class="icon icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>
+                </button>
+                <button id="toggleMute" class="icon-button" type="button" aria-label="静音" title="静音">
+                  <svg class="icon icon-sound" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                  <svg class="icon icon-muted" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9l5 6M21 9l-5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </button>
+                <input
+                  id="volumeRange"
+                  class="volume-range"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value="1"
+                  data-i18n-aria-label="preview.volume"
+                  aria-label="音量"
+                />
                 <span id="previewTime" class="meta preview-time">0:00 / 0:00</span>
                 <label class="preview-rate">
-                  <span data-i18n="preview.speed">倍速</span>
-                  <select id="playbackRate" data-i18n-aria-label="preview.speed">
+                  <select id="playbackRate" data-i18n-aria-label="preview.speed" aria-label="播放速度">
                     <option value="0.75">0.75×</option>
                     <option value="1" selected>1×</option>
                     <option value="1.25">1.25×</option>
@@ -203,7 +217,9 @@
                     <option value="2">2×</option>
                   </select>
                 </label>
-                <button id="toggleFullscreen" class="small ghost" type="button" data-i18n="preview.fullscreen">全屏</button>
+                <button id="toggleFullscreen" class="icon-button" type="button" aria-label="全屏" title="全屏">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H6v4H4zM14 4h6v6h-2V6h-4zM4 14h2v4h4v2H4zM18 14h2v6h-6v-2h4z"/></svg>
+                </button>
               </div>
               <div id="previewError" class="error preview-error is-hidden" role="alert"></div>
             </div>
@@ -222,6 +238,8 @@
                 <canvas
                   id="waveformCanvas"
                   role="img"
+                  tabindex="0"
+                  aria-keyshortcuts="Space"
                   data-i18n-aria-label="waveform.aria"
                   aria-label="音频波形与字幕时间位置"
                 ></canvas>

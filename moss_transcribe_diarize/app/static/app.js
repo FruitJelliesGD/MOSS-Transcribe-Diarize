@@ -99,9 +99,8 @@ const previewModeToggleEl = document.querySelector('#previewModeToggle');
 const previewErrorEl = document.querySelector('#previewError');
 const previewFrameEl = document.querySelector('.preview-frame');
 const togglePlaybackBtn = document.querySelector('#togglePlayback');
-const seekBackBtn = document.querySelector('#seekBack');
-const seekForwardBtn = document.querySelector('#seekForward');
 const toggleMuteBtn = document.querySelector('#toggleMute');
+const volumeRangeEl = document.querySelector('#volumeRange');
 const previewTimeEl = document.querySelector('#previewTime');
 const playbackRateSelect = document.querySelector('#playbackRate');
 const toggleFullscreenBtn = document.querySelector('#toggleFullscreen');
@@ -160,6 +159,11 @@ let waveformHoverRatio = null;
 let waveformStatusKey = '';
 let waveformZoom = 1;
 let waveformViewStart = 0;
+let waveformFollowRaf = 0;
+let waveformFollowLastTime = 0;
+let waveformSegments = [];
+let activeSegmentIndexes = new Set();
+let lastPlaybackClockText = '';
 let previewFullscreen = false;
 
 class SubmissionError extends Error {
@@ -290,6 +294,7 @@ function updateBurnAction(job = currentJob) {
   const audioOnly = isAudioOnlyJob(job);
   workbench.classList.toggle('audio-only-job', audioOnly);
   renderBtn.classList.toggle('is-hidden', audioOnly);
+  toggleFullscreenBtn.classList.toggle('is-hidden', audioOnly);
   renderBtn.disabled = !job || !ffmpegAvailable || rendering || audioOnly;
   if (!ffmpegAvailable) renderBtn.textContent = t('actions.ffmpegUnavailable');
   else if (rendering) renderBtn.textContent = t('actions.burning');
@@ -640,6 +645,7 @@ document.addEventListener('click', (event) => {
   if (event.target instanceof Element && !event.target.closest('.toolbar-more')) closeToolbarMore();
 });
 followPlaybackToggle.addEventListener('change', () => {
+  ensureWaveformFollow();
   if (!followPlaybackToggle.checked) return;
   syncActiveSegment(undefined, false);
   const tr = tbody.querySelectorAll('tr')[activeSegmentIndex];
@@ -698,9 +704,13 @@ waveformWrapEl.addEventListener('wheel', handleWaveformWheel, { passive: false }
 waveformWrapEl.addEventListener('dblclick', resetWaveformZoom);
 togglePlaybackBtn.addEventListener('click', togglePreviewPlayback);
 preview.addEventListener('click', togglePreviewPlayback);
-seekBackBtn.addEventListener('click', () => seekPreviewBy(-5));
-seekForwardBtn.addEventListener('click', () => seekPreviewBy(5));
 toggleMuteBtn.addEventListener('click', togglePreviewMute);
+volumeRangeEl.addEventListener('input', () => {
+  const value = Math.max(0, Math.min(1, Number(volumeRangeEl.value)));
+  preview.volume = value;
+  if (value > 0 && preview.muted) preview.muted = false;
+  updatePlaybackControls();
+});
 playbackRateSelect.addEventListener('change', () => {
   preview.playbackRate = Number(playbackRateSelect.value) || 1;
   updatePlaybackControls();
@@ -709,6 +719,9 @@ toggleFullscreenBtn.addEventListener('click', togglePreviewFullscreen);
 preview.addEventListener('play', updatePlaybackControls);
 preview.addEventListener('pause', updatePlaybackControls);
 preview.addEventListener('ended', updatePlaybackControls);
+preview.addEventListener('play', ensureWaveformFollow);
+preview.addEventListener('pause', ensureWaveformFollow);
+preview.addEventListener('ended', ensureWaveformFollow);
 preview.addEventListener('volumechange', updatePlaybackControls);
 preview.addEventListener('ratechange', updatePlaybackControls);
 preview.addEventListener('durationchange', updatePlaybackClock);
@@ -737,6 +750,7 @@ tbody.addEventListener('input', (event) => {
   if (event.target.classList.contains('start') || event.target.classList.contains('end')) {
     waveformBaseDirty = true;
     validateEditorSegments();
+    refreshWaveformSegments();
     syncActiveSegment(undefined, true);
   }
   else {
@@ -771,7 +785,7 @@ speakerMapEl.addEventListener('focusout', () => {
 });
 tbody.addEventListener('focusin', (event) => {
   const tr = event.target.closest('tr');
-  if (!tr) return;
+  if (!tr || event.target === tr) return;
   const rowIndex = Number(tr.dataset.index);
   setSelectedSegment(rowIndex);
   setActiveSegment(rowIndex, false, [rowIndex]);
@@ -789,8 +803,25 @@ for (const id of ['fontSize', 'marginV', 'showSpeaker', 'speakerColors']) {
   });
 }
 
+function isPlaybackShortcutTarget(target) {
+  if (!(target instanceof Element)) return false;
+  if (target.closest('input, textarea, select, button, a, [contenteditable="true"]')) return false;
+  if (target === waveformCanvasEl) return true;
+  const row = target.closest('#segments tr');
+  return !!row && row.classList.contains('selected');
+}
+
 document.addEventListener('keydown', (event) => {
   if (workbench.classList.contains('is-hidden')) return;
+  const isSpace = event.key === ' ' || event.code === 'Space';
+  if (isSpace && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (target && isPlaybackShortcutTarget(target)) {
+      event.preventDefault();
+      if (!event.repeat) togglePreviewPlayback();
+      return;
+    }
+  }
   if (!event.ctrlKey && !event.metaKey) return;
   const key = String(event.key || '').toLowerCase();
   if (key === 'f') {
@@ -1179,6 +1210,7 @@ function showImportView(options = {}) {
   currentJob = null;
   replaceSelectedJobUrl(null);
   setEditorDirty(false);
+  stopWaveformFollow();
   clearEditorHistory();
   if (!options.preserveError) clearImportError();
   setVisible(importView);
@@ -1442,6 +1474,7 @@ function updatePreviewModeControls(job) {
 function setPreviewElement(job, outputMode, options = {}) {
   const nextOutputMode = !!(outputMode && hasRenderedOutput(job));
   const restoreTime = options.preserveTime ? Number(preview.currentTime || 0) : 0;
+  stopWaveformFollow();
   stopPreviewSync();
   if (restoreTime > 0) {
     preview.addEventListener('loadedmetadata', () => {
@@ -1828,6 +1861,7 @@ async function deleteJob(jobId) {
   if (currentJob && currentJob.id === jobId) {
     currentJob = null;
     stopPreviewSync();
+    stopWaveformFollow();
     previewViewingOutput = false;
     preview.removeAttribute('src');
     preview.removeAttribute('data-job-id');
@@ -2036,16 +2070,19 @@ function speakerDisplayName(speaker) {
 
 function renderSegments(segments, options = {}) {
   waveformBaseDirty = true;
+  refreshWaveformSegments(segments);
   editingTableRenderInProgress = true;
   try {
     tbody.innerHTML = '';
     activeSegmentIndex = -1;
     activeSegmentIndexesKey = null;
+    activeSegmentIndexes = new Set();
     selectedSegmentIndex = -1;
     for (const [index, segment] of segments.entries()) {
       const tr = document.createElement('tr');
       tr.dataset.id = segment.id;
       tr.dataset.index = String(index);
+      tr.tabIndex = -1;
       tr.innerHTML = `
         <td class="time-cell">
           <input class="start" type="number" min="0" step="0.01" value="${escapeHtml(formatEditableTime(segment.start))}" aria-label="${escapeHtml(t('segments.start'))} ${index + 1}">
@@ -2063,6 +2100,7 @@ function renderSegments(segments, options = {}) {
       `;
       tr.addEventListener('click', (event) => {
         if (event.target.closest('input, textarea')) return;
+        tr.focus({ preventScroll: true });
         const rowIndex = Number(tr.dataset.index);
         setSelectedSegment(rowIndex);
         const start = Number(tr.querySelector('.start').value);
@@ -2135,6 +2173,14 @@ function currentWaveformData() {
   return waveformData && currentJob && waveformJobId === currentJob.id ? waveformData : null;
 }
 
+function refreshWaveformSegments(segments) {
+  const source = segments || collectSegments();
+  waveformSegments = source.map((segment) => ({
+    start: Number(segment.start),
+    end: Number(segment.end),
+  }));
+}
+
 function mediaDurationSeconds() {
   const data = currentWaveformData();
   const waveformDuration = data ? Number(data.duration) : 0;
@@ -2192,10 +2238,12 @@ function resetWaveformZoom() {
   if (waveformZoom === 1 && waveformViewStart === 0) return;
   waveformZoom = 1;
   waveformViewStart = 0;
+  stopWaveformFollow();
   waveformHoverRatio = null;
   waveformTooltipEl.classList.add('is-hidden');
   waveformBaseDirty = true;
   updateWaveformZoomLabel();
+  ensureWaveformFollow();
   drawWaveform();
 }
 
@@ -2211,23 +2259,73 @@ function updateWaveformFollow(time) {
   if (!(view.viewDuration > 0) || !followPlaybackToggle.checked) return;
   const current = Number.isFinite(time) ? time : Number(preview.currentTime || 0);
   const playing = !preview.paused && !preview.ended;
-  if (playing) {
-    const rightEdge = view.start + view.viewDuration * 0.82;
-    if (current < view.start || current > rightEdge) {
-      const targetStart = Math.max(
-        0,
-        Math.min(view.duration - view.viewDuration, current - view.viewDuration * 0.28),
-      );
-      waveformViewStart = view.start + (targetStart - view.start) * 0.16;
-      waveformBaseDirty = true;
-    }
-  } else if (current < view.start || current > view.end) {
+  if (playing) return;
+  if (current < view.start || current > view.end) {
     waveformViewStart = Math.max(
       0,
       Math.min(view.duration - view.viewDuration, current - view.viewDuration * 0.5),
     );
     waveformBaseDirty = true;
   }
+}
+
+function startWaveformFollow() {
+  if (waveformFollowRaf) return;
+  waveformFollowLastTime = performance.now();
+  waveformFollowRaf = requestAnimationFrame(stepWaveformFollow);
+}
+
+function stopWaveformFollow() {
+  if (!waveformFollowRaf) return;
+  cancelAnimationFrame(waveformFollowRaf);
+  waveformFollowRaf = 0;
+}
+
+function stepWaveformFollow(now) {
+  waveformFollowRaf = 0;
+  if (
+    !currentJob
+    || workbench.classList.contains('is-hidden')
+    || preview.paused
+    || preview.ended
+    || waveformZoom <= 1
+    || !followPlaybackToggle.checked
+  ) {
+    return;
+  }
+  const view = waveformView();
+  if (!(view.viewDuration > 0)) return;
+  const current = Number(preview.currentTime || 0);
+  const target = Math.max(
+    0,
+    Math.min(view.duration - view.viewDuration, current - view.viewDuration * 0.35),
+  );
+  const elapsed = Math.max(0.001, Math.min(0.1, (now - waveformFollowLastTime) / 1000 || 1 / 60));
+  waveformFollowLastTime = now;
+  const remaining = target - waveformViewStart;
+  if (Math.abs(remaining) > 0.001) {
+    waveformViewStart += remaining * (1 - Math.exp(-elapsed / 0.12));
+  } else {
+    waveformViewStart = target;
+  }
+  waveformBaseDirty = true;
+  drawWaveform();
+  waveformFollowRaf = requestAnimationFrame(stepWaveformFollow);
+}
+
+function ensureWaveformFollow() {
+  const view = waveformView();
+  const shouldFollow = Boolean(
+    currentJob
+    && !workbench.classList.contains('is-hidden')
+    && waveformZoom > 1
+    && followPlaybackToggle.checked
+    && view.viewDuration > 0
+    && !preview.paused
+    && !preview.ended
+  );
+  if (shouldFollow) startWaveformFollow();
+  else stopWaveformFollow();
 }
 
 function setWaveformStatusKey(key) {
@@ -2241,6 +2339,7 @@ async function loadWaveform(job) {
   const jobId = job.id;
   if (waveformJobId === jobId && waveformData) return;
   if (waveformJobId !== jobId) {
+    stopWaveformFollow();
     waveformZoom = 1;
     waveformViewStart = 0;
     updateWaveformZoomLabel();
@@ -2335,8 +2434,7 @@ function drawWaveformBase(canvas, width, height, dpr) {
       const bar = Math.max(1, amplitude * half);
       ctx.fillRect(x, mid - bar, 1, bar * 2);
     }
-    const segments = collectSegments();
-    const activeSet = new Set(activeSegmentIndexesAt(Number(preview.currentTime || 0), segments));
+    const segments = waveformSegments;
     const laneY = height - 13;
     const laneHeight = 8;
     for (const [index, segment] of segments.entries()) {
@@ -2346,11 +2444,9 @@ function drawWaveformBase(canvas, width, height, dpr) {
       const x0 = Math.max(0, Math.min(width, waveformTimeToX(start, width, view)));
       const x1 = Math.max(0, Math.min(width, waveformTimeToX(end, width, view)));
       if (x1 <= 0 || x0 >= width) continue;
-      ctx.fillStyle = activeSet.has(index)
-        ? '#007d77'
-        : index % 2
-          ? 'rgba(0, 125, 119, 0.28)'
-          : 'rgba(189, 138, 22, 0.32)';
+      ctx.fillStyle = index % 2
+        ? 'rgba(0, 125, 119, 0.28)'
+        : 'rgba(189, 138, 22, 0.32)';
       ctx.fillRect(Math.floor(x0), laneY, Math.max(1, Math.ceil(x1 - x0)), laneHeight);
     }
   } else if (waveformStatusKey) {
@@ -2396,6 +2492,22 @@ function drawWaveform() {
   const duration = mediaDurationSeconds();
   const view = waveformView();
   if (duration > 0 && view.viewDuration > 0) {
+    if (activeSegmentIndexes.size) {
+      const laneY = height - 13;
+      const laneHeight = 8;
+      ctx.fillStyle = '#007d77';
+      for (const index of activeSegmentIndexes) {
+        const segment = waveformSegments[index];
+        if (!segment) continue;
+        const start = Number(segment.start);
+        const end = Number(segment.end);
+        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+        const x0 = Math.max(0, Math.min(width, waveformTimeToX(start, width, view)));
+        const x1 = Math.max(0, Math.min(width, waveformTimeToX(end, width, view)));
+        if (x1 <= 0 || x0 >= width) continue;
+        ctx.fillRect(Math.floor(x0), laneY, Math.max(1, Math.ceil(x1 - x0)), laneHeight);
+      }
+    }
     const currentTime = Math.max(0, Math.min(duration, Number(preview.currentTime || 0)));
     if (currentTime >= view.start && currentTime <= view.end) {
       const x = waveformTimeToX(currentTime, width, view);
@@ -2457,6 +2569,7 @@ function handleWaveformLeave() {
 function handleWaveformClick(event) {
   const info = waveformTimeAtEvent(event);
   if (!info) return;
+  waveformCanvasEl.focus({ preventScroll: true });
   try {
     preview.currentTime = info.time;
   } catch (err) {}
@@ -2486,6 +2599,7 @@ function handleWaveformWheel(event) {
   waveformTooltipEl.classList.add('is-hidden');
   waveformBaseDirty = true;
   updateWaveformZoomLabel();
+  ensureWaveformFollow();
   drawWaveform();
 }
 
@@ -2504,20 +2618,6 @@ function togglePreviewPlayback() {
   } else {
     preview.pause();
   }
-}
-
-function seekPreviewBy(seconds) {
-  const mediaDuration = Number(preview.duration);
-  const duration = Number.isFinite(mediaDuration) && mediaDuration > 0
-    ? mediaDuration
-    : mediaDurationSeconds();
-  if (!(duration > 0)) return;
-  const target = Math.max(0, Math.min(duration, Number(preview.currentTime || 0) + seconds));
-  try {
-    preview.currentTime = target;
-  } catch (err) {}
-  syncActiveSegment(target, true);
-  updatePlaybackClock();
 }
 
 function togglePreviewMute() {
@@ -2545,23 +2645,31 @@ function updatePlaybackClock() {
   const duration = Number.isFinite(mediaDuration) && mediaDuration > 0
     ? mediaDuration
     : mediaDurationSeconds();
-  previewTimeEl.textContent = `${formatClock(current)} / ${formatClock(duration)}`;
+  const text = `${formatClock(current)} / ${formatClock(duration)}`;
+  if (text === lastPlaybackClockText) return;
+  lastPlaybackClockText = text;
+  previewTimeEl.textContent = text;
 }
 
 function updatePlaybackControls() {
   if (!togglePlaybackBtn) return;
-  const playKey = preview.paused || preview.ended ? 'preview.play' : 'preview.pause';
-  togglePlaybackBtn.textContent = t(playKey);
+  const playing = !preview.paused && !preview.ended;
+  const playKey = playing ? 'preview.pause' : 'preview.play';
+  togglePlaybackBtn.classList.toggle('is-playing', playing);
   togglePlaybackBtn.setAttribute('aria-label', t(playKey));
   togglePlaybackBtn.title = t(playKey);
   const muteKey = preview.muted ? 'preview.unmute' : 'preview.mute';
-  toggleMuteBtn.textContent = t(muteKey);
+  toggleMuteBtn.classList.toggle('is-muted', preview.muted);
   toggleMuteBtn.setAttribute('aria-label', t(muteKey));
   toggleMuteBtn.title = t(muteKey);
   const fullscreenKey = previewFullscreen ? 'preview.exitFullscreen' : 'preview.fullscreen';
-  toggleFullscreenBtn.textContent = t(fullscreenKey);
   toggleFullscreenBtn.setAttribute('aria-label', t(fullscreenKey));
   toggleFullscreenBtn.title = t(fullscreenKey);
+  if (volumeRangeEl) {
+    const volume = Math.max(0, Math.min(1, Number(preview.volume)));
+    volumeRangeEl.value = String(volume);
+    volumeRangeEl.setAttribute('aria-valuetext', `${Math.round(volume * 100)}%`);
+  }
   if (playbackRateSelect && Number.isFinite(Number(preview.playbackRate))) {
     const value = String(preview.playbackRate);
     if ([...playbackRateSelect.options].some((option) => option.value === value)) {
@@ -3162,7 +3270,7 @@ function assScriptScale() {
 
 function schedulePreviewSync() {
   if (previewSyncRequest !== null || preview.paused || preview.ended) return;
-  if (typeof preview.requestVideoFrameCallback === 'function') {
+  if (typeof preview.requestVideoFrameCallback === 'function' && Number(preview.videoWidth || 0) > 0) {
     previewSyncRequestKind = 'video';
     previewSyncRequest = preview.requestVideoFrameCallback((_now, metadata) => {
       previewSyncRequest = null;
@@ -3196,24 +3304,39 @@ function stopPreviewSync() {
 function syncActiveSegment(timeOverride, forceRender = false) {
   const time = Number.isFinite(timeOverride) ? timeOverride : Number(preview.currentTime || 0);
   updateWaveformFollow(time);
-  const segments = collectSegments();
-  const activeIndexes = activeSegmentIndexesAt(time, segments);
+  const hasCachedSegments = waveformSegments.length > 0;
+  const timedSegments = hasCachedSegments ? waveformSegments : collectSegments();
+  const activeIndexes = activeSegmentIndexesAt(time, timedSegments);
   const index = activeIndexes.length ? activeIndexes[0] : -1;
   const activeSetChanged = setActiveSegment(index, true, activeIndexes);
-  if (activeSetChanged || forceRender) updateSubtitlePreview(segments, activeIndexes);
+  if (activeSetChanged || forceRender) {
+    updateSubtitlePreview(hasCachedSegments ? collectSegments() : timedSegments, activeIndexes);
+  }
   updatePlaybackClock();
-  drawWaveform();
+  ensureWaveformFollow();
+  if (!waveformFollowRaf) drawWaveform();
 }
 
 function setActiveSegment(index, shouldScroll, activeIndexes) {
   const normalizedIndexes = activeIndexes || (index >= 0 ? [index] : []);
   const nextIndexesKey = normalizedIndexes.join(',');
   if (index === activeSegmentIndex && nextIndexesKey === activeSegmentIndexesKey) return false;
+  const previousIndex = activeSegmentIndex;
+  const previousIndexes = activeSegmentIndexes;
   const activeSet = new Set(normalizedIndexes);
   activeSegmentIndex = index;
   activeSegmentIndexesKey = nextIndexesKey;
-  for (const tr of tbody.querySelectorAll('tr')) {
-    const rowIndex = Number(tr.dataset.index);
+  activeSegmentIndexes = activeSet;
+  const rows = tbody.querySelectorAll('tr');
+  const touchedIndexes = new Set([
+    previousIndex,
+    index,
+    ...previousIndexes,
+    ...normalizedIndexes,
+  ]);
+  for (const rowIndex of touchedIndexes) {
+    if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= rows.length) continue;
+    const tr = rows[rowIndex];
     const active = rowIndex === index;
     const overlap = activeSet.has(rowIndex);
     tr.classList.toggle('active', active);
@@ -3222,8 +3345,7 @@ function setActiveSegment(index, shouldScroll, activeIndexes) {
     if (active && shouldScroll && followPlaybackToggle.checked) scrollSegmentRowIntoView(tr);
   }
   updateSegmentActionControls();
-  waveformBaseDirty = true;
-  drawWaveform();
+  if (!waveformFollowRaf) drawWaveform();
   return true;
 }
 
