@@ -259,7 +259,7 @@ def create_app(
             return manager_error_response(exc)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return FileResponse(path, filename=path.name)
+        return FileResponse(path, filename=manager.download_filename(job_id, kind))
 
     return app
 

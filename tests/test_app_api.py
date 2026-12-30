@@ -10,6 +10,7 @@ import unittest
 import wave
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 from moss_transcribe_diarize.app.model_runner import TranscriptionResult
 
@@ -189,6 +190,8 @@ class AppApiTest(unittest.TestCase):
             self.assertEqual(download.status_code, 200)
             self.assertIn("edited", download.text)
             self.assertIn("Alice: edited", download.text)
+            self.assertIn('filename="sample.srt"', download.headers["content-disposition"])
+            self.assertNotIn("subtitle.srt", download.headers["content-disposition"])
 
             class Missing:
                 available = False
@@ -202,6 +205,58 @@ class AppApiTest(unittest.TestCase):
             deleted = client.delete(f"/api/jobs/{job_id}")
             self.assertEqual(deleted.status_code, 200)
             self.assertEqual(client.get(f"/api/jobs/{job_id}").status_code, 404)
+
+    def test_download_filenames_follow_media_name(self):
+        from fastapi.testclient import TestClient
+        from moss_transcribe_diarize.app.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = create_app(model_path="fake-model", runs_dir=tmpdir)
+            manager = app.state.manager
+            client = TestClient(app)
+
+            job, _ = manager.create_job_for_upload("clip.mp4")
+            expected = {
+                "json": "clip.json",
+                "segments": "clip.json",
+                "srt": "clip.srt",
+                "ass": "clip.ass",
+                "mp4": "clip.mp4",
+                "transcript": "clip.txt",
+            }
+            for kind, filename in expected.items():
+                with self.subTest(kind=kind):
+                    self.assertEqual(job.download_filename(kind), filename)
+
+            dotted, _ = manager.create_job_for_upload("lecture.v2.mp4")
+            self.assertEqual(dotted.download_filename("srt"), "lecture.v2.srt")
+
+            plain, _ = manager.create_job_for_upload("interview")
+            self.assertEqual(plain.download_filename("srt"), "interview.srt")
+
+            blank, _ = manager.create_job_for_upload("")
+            self.assertEqual(blank.download_filename("srt"), "subtitle.srt")
+
+            traversal, _ = manager.create_job_for_upload(r"C:\fakepath\..\evil\my.talk.mp4")
+            self.assertEqual(traversal.download_filename("srt"), "my.talk.srt")
+
+            with self.assertRaises(KeyError):
+                job.download_filename("zip")
+
+            job.srt_path.write_text("1\n", encoding="utf-8")
+            response = client.get(f"/api/jobs/{job.id}/download?kind=srt")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('filename="clip.srt"', response.headers["content-disposition"])
+            self.assertNotIn("subtitle.srt", response.headers["content-disposition"])
+
+            unicode_job, _ = manager.create_job_for_upload("11月5日 小李.mp4")
+            unicode_job.srt_path.write_text("1\n", encoding="utf-8")
+            unicode_response = client.get(f"/api/jobs/{unicode_job.id}/download?kind=srt")
+            self.assertEqual(unicode_response.status_code, 200)
+            self.assertIn(
+                "filename*=utf-8''" + quote("11月5日 小李.srt"),
+                unicode_response.headers["content-disposition"],
+            )
 
     def test_running_job_exposes_live_token_progress(self):
         from fastapi.testclient import TestClient

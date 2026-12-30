@@ -28,6 +28,24 @@ from .model_runner import ModelRunner
 
 
 TERMINAL_STATES = {"waiting_review", "done", "failed", "cancelled"}
+DOWNLOAD_SUFFIXES = {
+    "json": ".json",
+    "segments": ".json",
+    "srt": ".srt",
+    "ass": ".ass",
+    "mp4": ".mp4",
+    "transcript": ".txt",
+}
+
+
+def _download_stem(media_name: str) -> str:
+    name = str(media_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    stem = Path(name).stem.strip()
+    cleaned = "".join(
+        "_" if ord(char) < 32 or char in '<>:"/\\|?*' else char
+        for char in stem
+    ).rstrip(" .")
+    return cleaned or "subtitle"
 
 
 class JobManagerError(Exception):
@@ -88,6 +106,13 @@ class JobRecord:
     @property
     def job_path(self) -> Path:
         return Path(self.job_dir) / "job.json"
+
+    def download_filename(self, kind: str) -> str:
+        try:
+            suffix = DOWNLOAD_SUFFIXES[kind]
+        except KeyError:
+            raise KeyError(f"Unsupported download kind: {kind}") from None
+        return f"{_download_stem(self.media_name)}{suffix}"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -392,6 +417,9 @@ class JobManager:
         if not path.exists():
             raise JobManagerError("file_not_ready", f"File is not ready: {kind}")
         return path
+
+    def download_filename(self, job_id: str, kind: str) -> str:
+        return self.get_job(job_id).download_filename(kind)
 
     def _worker_loop(self) -> None:
         while True:
