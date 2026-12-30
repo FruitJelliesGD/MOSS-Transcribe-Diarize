@@ -76,6 +76,7 @@
       padding: 4px 8px;
       font-size: 12px;
     }
+    [hidden] { display: none !important; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     .pill {
       display: inline-flex;

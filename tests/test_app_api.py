@@ -294,6 +294,158 @@ class AppApiTest(unittest.TestCase):
             self.assertEqual(finished["status"], "waiting_review")
             self.assertEqual(finished["usage"]["generated_tokens"], 5)
 
+    def test_cancel_queued_job_skips_runner(self):
+        from fastapi.testclient import TestClient
+        from moss_transcribe_diarize.app.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = create_app(model_path="fake-model", runs_dir=tmpdir)
+            runner = FakeRunner()
+            manager = app.state.manager
+            manager.model_runner = runner
+            client = TestClient(app)
+
+            job, input_path = manager.create_job_for_upload("queued.wav")
+            input_path.write_bytes(wav_bytes())
+            cancelled = client.post(f"/api/jobs/{job.id}/cancel")
+
+            self.assertEqual(cancelled.status_code, 200)
+            self.assertEqual(cancelled.json()["status"], "cancelled")
+            self.assertIsNone(cancelled.json()["error"])
+            manager.enqueue(job.id)
+            manager._queue.join()
+
+            self.assertEqual(runner.calls, [])
+            self.assertEqual(client.get(f"/api/jobs/{job.id}").json()["status"], "cancelled")
+
+    def test_cancel_running_job_is_idempotent_and_allows_delete(self):
+        from fastapi.testclient import TestClient
+        from moss_transcribe_diarize.app.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = create_app(model_path="fake-model", runs_dir=tmpdir)
+            runner = BlockingRunner()
+            manager = app.state.manager
+            manager.model_runner = runner
+            client = TestClient(app)
+
+            created = client.post(
+                "/api/jobs",
+                files={"file": ("running.wav", wav_bytes(), "audio/wav")},
+                data={"max_new_tokens": "5"},
+            )
+            self.assertEqual(created.status_code, 200)
+            job_id = created.json()["id"]
+            self.assertTrue(runner.started.wait(timeout=2))
+            self.assertEqual(client.get(f"/api/jobs/{job_id}").json()["status"], "transcribing")
+
+            cancelled = client.post(f"/api/jobs/{job_id}/cancel")
+            self.assertEqual(cancelled.status_code, 200)
+            self.assertEqual(cancelled.json()["status"], "cancelled")
+            self.assertIsNone(cancelled.json()["error"])
+            repeated = client.post(f"/api/jobs/{job_id}/cancel")
+            self.assertEqual(repeated.status_code, 200)
+            self.assertEqual(repeated.json()["status"], "cancelled")
+
+            runner.release.set()
+            manager._queue.join()
+            final = client.get(f"/api/jobs/{job_id}").json()
+            self.assertEqual(final["status"], "cancelled")
+            self.assertIsNone(final["error"])
+
+            deleted = client.delete(f"/api/jobs/{job_id}")
+            self.assertEqual(deleted.status_code, 200)
+            self.assertEqual(client.get(f"/api/jobs/{job_id}").status_code, 404)
+            listed = client.get("/api/jobs").json()["jobs"]
+            self.assertNotIn(job_id, {job["id"] for job in listed})
+
+    def test_cancel_completed_job_returns_stable_error(self):
+        from fastapi.testclient import TestClient
+        from moss_transcribe_diarize.app.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = create_app(model_path="fake-model", runs_dir=tmpdir)
+            runner = FakeRunner()
+            app.state.manager.model_runner = runner
+            client = TestClient(app)
+
+            created = client.post(
+                "/api/jobs",
+                files={"file": ("completed.wav", wav_bytes(), "audio/wav")},
+            )
+            job_id = created.json()["id"]
+            for _ in range(40):
+                job = client.get(f"/api/jobs/{job_id}").json()
+                if job["status"] == "waiting_review":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(job["status"], "waiting_review")
+
+            cancelled = client.post(f"/api/jobs/{job_id}/cancel")
+
+            self.assertEqual(cancelled.status_code, 409)
+            self.assertEqual(cancelled.json()["code"], "job_not_running")
+            self.assertEqual(client.get(f"/api/jobs/{job_id}").json()["status"], "waiting_review")
+            missing = client.post("/api/jobs/does-not-exist/cancel")
+            self.assertEqual(missing.status_code, 404)
+            self.assertEqual(missing.json()["code"], "job_not_found")
+
+    def test_cancel_rendering_job_stays_cancelled(self):
+        from types import SimpleNamespace
+        from fastapi.testclient import TestClient
+        from moss_transcribe_diarize.app.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = create_app(model_path="fake-model", runs_dir=tmpdir)
+            runner = FakeRunner()
+            manager = app.state.manager
+            manager.model_runner = runner
+            client = TestClient(app)
+            created = client.post(
+                "/api/jobs",
+                files={"file": ("render.wav", wav_bytes(), "audio/wav")},
+            )
+            job_id = created.json()["id"]
+            for _ in range(40):
+                if client.get(f"/api/jobs/{job_id}").json()["status"] == "waiting_review":
+                    break
+                time.sleep(0.05)
+
+            render_started = threading.Event()
+            render_done = threading.Event()
+
+            def blocking_burn(input_media, ass_path, output_path, *, cancel_token):
+                render_started.set()
+                try:
+                    if not cancel_token.wait(2):
+                        raise AssertionError("Render was not cancelled")
+                    cancel_token.raise_if_cancelled()
+                finally:
+                    render_done.set()
+                return output_path
+
+            with (
+                patch(
+                    "moss_transcribe_diarize.app.jobs.detect_ffmpeg",
+                    return_value=SimpleNamespace(available=True),
+                ),
+                patch("moss_transcribe_diarize.app.jobs.burn_ass_subtitles", side_effect=blocking_burn),
+            ):
+                rendering = client.post(f"/api/jobs/{job_id}/render", json={"style": {}})
+                self.assertEqual(rendering.status_code, 200)
+                self.assertEqual(rendering.json()["status"], "rendering")
+                self.assertTrue(render_started.wait(timeout=2))
+
+                cancelled = client.post(f"/api/jobs/{job_id}/cancel")
+                self.assertEqual(cancelled.status_code, 200)
+                self.assertEqual(cancelled.json()["status"], "cancelled")
+                self.assertIsNone(cancelled.json()["error"])
+                self.assertTrue(render_done.wait(timeout=2))
+
+            final = client.get(f"/api/jobs/{job_id}").json()
+            self.assertEqual(final["status"], "cancelled")
+            self.assertIsNone(final["error"])
+
     def test_invalid_window_settings_are_rejected(self):
         from fastapi.testclient import TestClient
         from moss_transcribe_diarize.app.server import create_app

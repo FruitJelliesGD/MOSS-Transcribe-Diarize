@@ -16,6 +16,7 @@ INDEX_PATH = STATIC_DIR / "index.html"
 ERROR_STATUS_CODES = {
     "job_not_found": 404,
     "job_running": 409,
+    "job_not_running": 409,
     "media_missing": 404,
     "invalid_decoding": 400,
     "invalid_max_length": 400,
@@ -117,7 +118,7 @@ def create_app(
 
     @app.get("/api/jobs")
     def list_jobs():
-        return {"jobs": [job.to_dict() for job in manager.list_jobs()]}
+        return {"jobs": manager.list_job_dicts()}
 
     @app.post("/api/jobs")
     async def create_job(
@@ -153,7 +154,7 @@ def create_app(
                         break
                     handle.write(chunk)
             manager.enqueue(job.id)
-            return job.to_dict()
+            return manager.get_job_dict(job.id)
         except Exception as exc:
             manager._set_status(job, "failed", 1.0, error=str(exc))
             raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -161,7 +162,7 @@ def create_app(
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str):
         try:
-            return manager.get_job(job_id).to_dict()
+            return manager.get_job_dict(job_id)
         except JobManagerError as exc:
             return manager_error_response(exc)
 
@@ -170,6 +171,14 @@ def create_app(
         try:
             manager.delete_job(job_id)
             return {"ok": True}
+        except JobManagerError as exc:
+            return manager_error_response(exc)
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        try:
+            manager.cancel_job(job_id)
+            return manager.get_job_dict(job_id)
         except JobManagerError as exc:
             return manager_error_response(exc)
 
@@ -191,7 +200,7 @@ def create_app(
                 window_seconds=payload.get("window_seconds"),
                 overlap_seconds=payload.get("overlap_seconds"),
             )
-            return job.to_dict()
+            return manager.get_job_dict(job.id)
         except JobManagerError as exc:
             return manager_error_response(exc)
         except Exception as exc:
@@ -245,7 +254,7 @@ def create_app(
             except Exception:
                 payload = {}
             job = manager.render(job_id, payload.get("style") if isinstance(payload, dict) else None)
-            return job.to_dict()
+            return manager.get_job_dict(job.id)
         except JobManagerError as exc:
             return manager_error_response(exc)
         except Exception as exc:

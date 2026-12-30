@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import inspect
 import tempfile
 import time
 import math
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from moss_transcribe_diarize.cancellation import CancellationToken, TaskCancelled
 from moss_transcribe_diarize.inference_utils import DEFAULT_PROMPT
 from moss_transcribe_diarize.transcript_parser import TranscriptSegment, TranscriptStreamParser
 
@@ -15,6 +17,18 @@ from .merge import WindowTranscript, assemble_window_transcripts, transcript_tex
 
 class LongformError(RuntimeError):
     """A window could not be produced completely within the configured budget."""
+
+
+def _accepts_cancel_token(runner) -> bool:
+    try:
+        parameters = inspect.signature(runner.transcribe).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == "cancel_token"
+        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +102,7 @@ class LongformTranscriber:
         self.runner = runner
         self.options = options or LongformOptions()
         self.workspace = str(workspace) if workspace is not None else None
+        self._accepts_cancel_token = _accepts_cancel_token(runner)
 
     def transcribe(
         self,
@@ -98,6 +113,7 @@ class LongformTranscriber:
         decoding: str = "greedy",
         temperature: float | None = None,
         status_callback=None,
+        cancel_token: CancellationToken | None = None,
     ):
         started = time.time()
         options = self.options
@@ -111,16 +127,28 @@ class LongformTranscriber:
         all_attempt_tokens = 0
         maximum_progress = 0.0
 
+        def check_cancelled() -> None:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+
         def report(status: str, progress: float, tokens: int | None = None) -> None:
             nonlocal maximum_progress
+            check_cancelled()
             maximum_progress = max(maximum_progress, min(0.82, progress))
             if status_callback is not None:
                 status_callback(status, maximum_progress, tokens)
+            check_cancelled()
 
+        check_cancelled()
         with tempfile.TemporaryDirectory(prefix="mtd-longform-", dir=self.workspace) as work:
             work_path = Path(work)
             report("preparing_audio", 0.01)
-            spool = decode_audio_to_wav(media_path, work_path / "canonical.wav")
+            spool = decode_audio_to_wav(
+                media_path,
+                work_path / "canonical.wav",
+                cancel_token=cancel_token,
+            )
+            check_cancelled()
             total_frames = spool.frames
             total_seconds = total_frames / float(rate)
             initial = self._plan(total_frames, window_frames, overlap_frames)
@@ -133,30 +161,39 @@ class LongformTranscriber:
                 window_start = window.start_frame / float(rate)
 
                 def callback(status: str, progress: float | None, tokens: int | None = None) -> None:
+                    check_cancelled()
                     local = 0.0 if progress is None else max(0.0, min(1.0, progress))
                     estimate = completed_seconds() + local * duration
                     overall = 0.05 + 0.77 * min(1.0, estimate / max(total_seconds, 1e-9))
                     report("transcribing", overall, all_attempt_tokens + (tokens or 0))
+                    check_cancelled()
 
                 return callback
 
             def invoke(window: _Window, attempt: int) -> _Outcome | list[_Outcome]:
                 nonlocal attempts, prompt_tokens, generated_tokens, all_attempt_tokens
+                check_cancelled()
                 window_start = window.start_frame / float(rate)
                 window_end = window.end_frame / float(rate)
                 audio_path = work_path / f"window-{window.start_frame}-{window.end_frame}-{attempt}.wav"
                 copy_audio_range(spool.path, audio_path, window.start_frame, window.end_frame)
+                check_cancelled()
                 attempts += 1
                 try:
-                    result = self.runner.transcribe(
-                        audio_path,
-                        prompt=prompt,
-                        max_length=max_length,
-                        max_new_tokens=options.max_new_tokens,
-                        decoding=decoding,
-                        temperature=temperature,
-                        status_callback=window_callback(window),
-                    )
+                    runner_kwargs = {
+                        "prompt": prompt,
+                        "max_length": max_length,
+                        "max_new_tokens": options.max_new_tokens,
+                        "decoding": decoding,
+                        "temperature": temperature,
+                        "status_callback": window_callback(window),
+                    }
+                    if cancel_token is not None and self._accepts_cancel_token:
+                        runner_kwargs["cancel_token"] = cancel_token
+                    result = self.runner.transcribe(audio_path, **runner_kwargs)
+                    check_cancelled()
+                except TaskCancelled:
+                    raise
                 except Exception as exc:
                     message = str(exc).lower()
                     context_error = any(
@@ -169,6 +206,7 @@ class LongformTranscriber:
                 finally:
                     audio_path.unlink(missing_ok=True)
 
+                check_cancelled()
                 prompt_tokens += int(result.prompt_len or 0)
                 generated_tokens += int(result.generated_tokens or 0)
                 all_attempt_tokens += int(result.generated_tokens or 0)
@@ -178,6 +216,7 @@ class LongformTranscriber:
                 if hit_limit:
                     return self._split(window, invoke=invoke)
 
+                check_cancelled()
                 finish_reason = getattr(result, "finish_reason", None)
                 if finish_reason not in {"stop", "length"}:
                     raise LongformError(
@@ -198,6 +237,7 @@ class LongformTranscriber:
                     if attempt == 0:
                         return invoke(window, 1)
                     raise
+                check_cancelled()
                 covered.append((window_start, window_end))
                 report(
                     "transcribing",
@@ -208,16 +248,20 @@ class LongformTranscriber:
 
             outcomes: list[_Outcome] = []
             for window in initial:
+                check_cancelled()
                 value = invoke(window, 0)
+                check_cancelled()
                 if isinstance(value, list):
                     outcomes.extend(value)
                 else:
                     outcomes.append(value)
 
             outcomes.sort(key=lambda item: (item.window.start_frame, item.window.end_frame))
+            check_cancelled()
             report("merging", 0.81)
             if len(outcomes) == 1 and outcomes[0].window.start_frame == 0 and outcomes[0].window.end_frame == total_frames:
                 original = outcomes[0].result
+                check_cancelled()
                 return replace(
                     original,
                     elapsed_sec=time.time() - started,
@@ -240,6 +284,7 @@ class LongformTranscriber:
             ]
             merged = assemble_window_transcripts(transcripts)
             template = outcomes[0].result
+            check_cancelled()
             report("merging", 0.82)
             return replace(
                 template,

@@ -10,6 +10,7 @@ from typing import Callable
 import torch
 from transformers import AutoModelForCausalLM, AutoProcessor
 
+from moss_transcribe_diarize.cancellation import CancellationToken
 from moss_transcribe_diarize.inference_utils import (
     DEFAULT_PROMPT,
     build_transcription_messages,
@@ -146,20 +147,33 @@ class ModelRunner:
         top_p: float | None = None,
         top_k: int | None = None,
         status_callback: StatusCallback | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> TranscriptionResult:
         do_sample = decoding == "sample"
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         with self._lock:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             if status_callback is not None:
                 status_callback("loading_model", 0.05, None)
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             self._ensure_loaded()
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             if status_callback is not None:
                 status_callback("transcribing", 0.10, None)
 
             def on_inputs_ready(prompt_len: int) -> None:
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
                 if status_callback is not None:
                     status_callback("transcribing", 0.25, None)
 
             def on_generated_tokens(generated_tokens: int) -> None:
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
                 if status_callback is not None:
                     status_callback(
                         "transcribing",
@@ -183,6 +197,8 @@ class ModelRunner:
                 input_callback=on_inputs_ready,
                 token_callback=on_generated_tokens,
             )
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             if status_callback is not None:
                 status_callback("transcribing", 0.85, int(result["generated_tokens"]))
             return TranscriptionResult(
