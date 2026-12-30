@@ -184,7 +184,7 @@
       border-right: 1px solid var(--line);
       background: #fbfaf7;
       display: grid;
-      grid-template-rows: auto 1fr;
+      grid-template-rows: auto auto minmax(0, 1fr);
       min-height: 0;
       overflow: visible;
     }
@@ -266,6 +266,7 @@
     .sidebar-toggle:hover,
     .sidebar-toggle:focus-visible { border-color: var(--teal); }
     .sidebar-collapsed .sidebar-head,
+    .sidebar-collapsed .task-controls,
     .sidebar-collapsed .task-list {
       display: none;
     }
@@ -293,6 +294,28 @@
       overflow: auto;
       padding: 8px;
     }
+    .task-empty {
+      padding: 10px;
+      line-height: 1.4;
+    }
+    .task-controls {
+      display: grid;
+      gap: 6px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--line);
+      min-width: 0;
+    }
+    .task-controls input,
+    .task-controls select {
+      min-width: 0;
+      padding: 7px 8px;
+      font-size: 12px;
+    }
+    .task-filter-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 6px;
+    }
     .task-item {
       width: 100%;
       border: 1px solid transparent;
@@ -305,6 +328,10 @@
     }
     .task-item:hover { background: #fffdfa; border-color: var(--line); }
     .task-item.active { background: white; border-color: #9cc5aa; }
+    .task-item:focus-visible {
+      outline: 2px solid var(--teal);
+      outline-offset: 1px;
+    }
     .task-row {
       display: flex;
       align-items: center;
@@ -319,6 +346,15 @@
       font-weight: 640;
     }
     .task-id { margin-top: 4px; }
+    .task-summary { margin-top: 4px; line-height: 1.35; }
+    .task-time {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 2px 8px;
+      margin-top: 4px;
+      line-height: 1.35;
+    }
+    .task-time span { overflow-wrap: anywhere; }
     .task-foot {
       display: flex;
       align-items: center;
@@ -329,6 +365,13 @@
     .task-progress {
       flex: 1 1 auto;
       min-width: 54px;
+    }
+    .task-progress-wrap {
+      display: flex;
+      align-items: center;
+      flex: 1 1 auto;
+      gap: 6px;
+      min-width: 0;
     }
     .content {
       min-width: 0;
@@ -718,7 +761,7 @@
       body.sidebar-collapsed main { grid-template-columns: minmax(0, 1fr); }
       .sidebar,
       body.sidebar-collapsed .sidebar {
-        grid-template-rows: auto minmax(0, 1fr);
+        grid-template-rows: auto auto minmax(0, 1fr);
         min-height: 0;
         max-height: 40vh;
         overflow: hidden;
@@ -743,7 +786,12 @@
         min-height: 32px;
       }
       body.sidebar-collapsed .sidebar-head { display: grid; }
+      body.sidebar-collapsed .task-controls { display: grid; }
       body.sidebar-collapsed .task-list { display: block; }
+      .task-controls {
+        gap: 5px;
+        padding: 6px 8px;
+      }
       .task-list {
         min-height: 0;
         padding: 5px 8px;
