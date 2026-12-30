@@ -47,6 +47,9 @@ const runtimeEl = document.querySelector('#runtime');
 const modelSummaryEl = document.querySelector('#modelSummary');
 const jobListEl = document.querySelector('#jobList');
 const jobCountEl = document.querySelector('#jobCount');
+const jobSearchInput = document.querySelector('#jobSearch');
+const jobStatusFilter = document.querySelector('#jobStatusFilter');
+const jobSortSelect = document.querySelector('#jobSort');
 const importErrorEl = document.querySelector('#importError');
 const processTitleEl = document.querySelector('#processTitle');
 const processNameEl = document.querySelector('#processName');
@@ -128,6 +131,7 @@ let savedEditorKey = '';
 let searchCursor = null;
 let editorStatusDescriptor = null;
 let editingTableRenderInProgress = false;
+const jobTimeFormatterCache = new Map();
 
 class SubmissionError extends Error {
   constructor(fallbackKey, data = null) {
@@ -425,10 +429,27 @@ function confirmDiscardUnsavedChanges() {
   return window.confirm(t('confirm.discardUnsavedChanges'));
 }
 
+function selectedJobIdFromUrl() {
+  return new URL(window.location.href).searchParams.get('job') || null;
+}
+
+function replaceSelectedJobUrl(jobId) {
+  const url = new URL(window.location.href);
+  if (jobId) url.searchParams.set('job', String(jobId));
+  else url.searchParams.delete('job');
+  if (url.href !== window.location.href) {
+    window.history.replaceState(window.history.state, '', url);
+  }
+}
+
 window.addEventListener('beforeunload', (event) => {
   if (!editorDirty) return;
   event.preventDefault();
   event.returnValue = '';
+});
+
+window.addEventListener('popstate', () => {
+  void restoreSelectionFromUrl();
 });
 
 decodingSelect.addEventListener('change', updateDecodingControls);
@@ -461,6 +482,10 @@ cancelRenderBtn.addEventListener('click', async () => {
   if (currentJob) await cancelJob(currentJob.id, cancelRenderBtn);
 });
 
+jobSearchInput.addEventListener('input', renderJobList);
+jobStatusFilter.addEventListener('change', renderJobList);
+jobSortSelect.addEventListener('change', renderJobList);
+
 jobListEl.addEventListener('click', async (event) => {
   const deleteButton = event.target.closest('[data-delete-id]');
   if (deleteButton) {
@@ -470,6 +495,15 @@ jobListEl.addEventListener('click', async (event) => {
   }
   const item = event.target.closest('[data-job-id]');
   if (item) await selectJobFromUser(item.dataset.jobId);
+});
+
+jobListEl.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  if (event.target.closest('button')) return;
+  const item = event.target.closest('[data-job-id]');
+  if (!item) return;
+  event.preventDefault();
+  void selectJobFromUser(item.dataset.jobId);
 });
 
 fileInput.addEventListener('change', handleFileSelection);
@@ -684,60 +718,311 @@ async function refreshJobs(options = {}) {
       }
     } else {
       currentJob = null;
+      replaceSelectedJobUrl(null);
       showImportView({ clearDraft: true });
     }
-  } else if (!options.keepSelection && jobs.length && options.selectLatest) {
-    await selectJob(jobs[0].id);
+  } else if (!options.keepSelection && options.selectLatest) {
+    await restoreInitialSelection(options.linkedJobId);
   }
   ensurePolling();
 }
 
+function jobDisplayName(job) {
+  const name = job && String(job.media_name || '').trim();
+  return name || t('common.unknownMedia');
+}
+
+function normalizedJobSearch(value) {
+  return String(value || '').normalize('NFKC').toLocaleLowerCase(getLocale()).trim();
+}
+
+function jobMatchesFilters(job, query, statusFilter) {
+  if (statusFilter === 'running' && !RUNNING_STATES.has(job.status)) return false;
+  if (
+    statusFilter !== 'all'
+    && statusFilter !== 'running'
+    && job.status !== statusFilter
+  ) return false;
+  if (!query) return true;
+  const searchable = normalizedJobSearch(`${job.media_name || ''} ${job.id || ''}`);
+  return searchable.includes(query);
+}
+
+function jobTimestampMs(value) {
+  const timestamp = Number(value);
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
+  return timestamp > 1e12 ? timestamp : timestamp * 1000;
+}
+
+function jobTimeFormatter(options) {
+  const locale = getLocale();
+  const cacheKey = `${locale}:${JSON.stringify(options)}`;
+  if (!jobTimeFormatterCache.has(cacheKey)) {
+    jobTimeFormatterCache.set(cacheKey, new Intl.DateTimeFormat(locale, options));
+  }
+  return jobTimeFormatterCache.get(cacheKey);
+}
+
+function formatJobTimestamp(value, exact = false) {
+  const timestamp = jobTimestampMs(value);
+  if (timestamp == null) return '';
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return '';
+  const options = exact
+    ? {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      second: '2-digit',
+    }
+    : {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    };
+  return jobTimeFormatter(options).format(date);
+}
+
+function localizedDurationUnit(kind, value) {
+  const formatted = new Intl.NumberFormat(getLocale(), { maximumFractionDigits: 1 }).format(value);
+  const singular = Number(value) === 1;
+  const singularKey = {
+    second: 'duration.oneSecond',
+    minute: 'duration.oneMinute',
+    hour: 'duration.oneHour',
+  }[kind];
+  const pluralKey = {
+    second: 'duration.seconds',
+    minute: 'duration.minutes',
+    hour: 'duration.hours',
+  }[kind];
+  return t(singular ? singularKey : pluralKey, { value: formatted });
+}
+
+function formatDuration(seconds) {
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value < 0) return '';
+  if (value < 1) return t('duration.underSecond');
+  if (value < 60) return localizedDurationUnit('second', value);
+  const roundedSeconds = Math.round(value);
+  const totalMinutes = Math.floor(roundedSeconds / 60);
+  const remainingSeconds = roundedSeconds % 60;
+  if (totalMinutes < 60) {
+    const minutes = localizedDurationUnit('minute', totalMinutes);
+    return remainingSeconds
+      ? t('duration.minutesSeconds', {
+        minutes,
+        seconds: localizedDurationUnit('second', remainingSeconds),
+      })
+      : minutes;
+  }
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remainingMinutes = totalMinutes % 60;
+  const hours = localizedDurationUnit('hour', totalHours);
+  return remainingMinutes
+    ? t('duration.hoursMinutes', {
+      hours,
+      minutes: localizedDurationUnit('minute', remainingMinutes),
+    })
+    : hours;
+}
+
+function jobDurationSeconds(job) {
+  const usage = job && job.usage ? job.usage : {};
+  const elapsed = usage.elapsed_sec == null ? job && job.elapsed_sec : usage.elapsed_sec;
+  if (elapsed != null && Number.isFinite(Number(elapsed)) && Number(elapsed) >= 0) {
+    return Number(elapsed);
+  }
+  const created = jobTimestampMs(job && job.created_at);
+  const updated = jobTimestampMs(job && job.updated_at);
+  if (created == null || updated == null || updated < created) return null;
+  return (updated - created) / 1000;
+}
+
+function jobProgressPercent(job) {
+  const value = Number(job && job.progress);
+  return Math.round(Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0)) * 100);
+}
+
+function sortedVisibleJobs() {
+  const query = normalizedJobSearch(jobSearchInput.value);
+  const statusFilter = jobStatusFilter.value || 'all';
+  const indexed = jobs
+    .map((job, index) => ({ job, index }))
+    .filter(({ job }) => jobMatchesFilters(job, query, statusFilter));
+  const sortMode = jobSortSelect.value || 'updated_desc';
+  const nameCollator = new Intl.Collator(getLocale(), { numeric: true, sensitivity: 'base' });
+  indexed.sort((left, right) => {
+    const a = left.job;
+    const b = right.job;
+    let difference = 0;
+    if (sortMode === 'created_desc') {
+      difference = Number(b.created_at || 0) - Number(a.created_at || 0);
+    } else if (sortMode === 'name_asc') {
+      difference = nameCollator.compare(jobDisplayName(a), jobDisplayName(b));
+    } else {
+      difference = Number(b.updated_at || 0) - Number(a.updated_at || 0);
+    }
+    if (difference) return difference;
+    const updated = Number(b.updated_at || 0) - Number(a.updated_at || 0);
+    if (updated) return updated;
+    return left.index - right.index;
+  });
+  return indexed.map(({ job }) => job);
+}
+
 function renderJobList() {
-  jobCountEl.textContent = tp('jobs.count', jobs.length);
+  const visibleJobs = sortedVisibleJobs();
+  const filtering = Boolean(normalizedJobSearch(jobSearchInput.value))
+    || (jobStatusFilter.value || 'all') !== 'all';
+  jobCountEl.textContent = filtering
+    ? tp('jobs.countFiltered', visibleJobs.length, { total: jobs.length })
+    : tp('jobs.count', jobs.length);
   if (!jobs.length) {
-    jobListEl.innerHTML = `<div class="meta" style="padding:10px">${escapeHtml(t('jobs.empty'))}</div>`;
+    jobListEl.innerHTML = `<div class="task-empty meta">${escapeHtml(t('jobs.empty'))}</div>`;
     return;
   }
-  jobListEl.innerHTML = jobs.map((job) => {
+  if (!visibleJobs.length) {
+    jobListEl.innerHTML = `<div class="task-empty meta">${escapeHtml(t('jobs.noMatches'))}</div>`;
+    return;
+  }
+  jobListEl.innerHTML = visibleJobs.map((job) => {
     const active = currentJob && currentJob.id === job.id ? ' active' : '';
     const canDelete = !RUNNING_STATES.has(job.status);
-    const percent = Math.round((job.progress || 0) * 100);
+    const percent = jobProgressPercent(job);
     const warning = truncationWarning(job);
+    const name = jobDisplayName(job);
+    const status = statusLabel(job.status);
+    const created = formatJobTimestamp(job.created_at);
+    const updated = formatJobTimestamp(job.updated_at);
+    const exactCreated = formatJobTimestamp(job.created_at, true);
+    const exactUpdated = formatJobTimestamp(job.updated_at, true);
+    const duration = formatDuration(jobDurationSeconds(job));
+    const timeParts = [];
+    if (created) {
+      timeParts.push(
+        `<span title="${escapeHtml(t('jobs.createdTime', { time: exactCreated }))}">`
+        + `${escapeHtml(t('jobs.createdTime', { time: created }))}</span>`
+      );
+    }
+    if (updated) {
+      timeParts.push(
+        `<span title="${escapeHtml(t('jobs.updatedTime', { time: exactUpdated }))}">`
+        + `${escapeHtml(t('jobs.updatedTime', { time: updated }))}</span>`
+      );
+    }
+    if (duration) {
+      timeParts.push(
+        `<span>${escapeHtml(t('jobs.processingDuration', { duration }))}</span>`
+      );
+    }
+    const cardLabel = t('jobs.cardLabel', { name, status, percent });
     return `
-      <div class="task-item${active}" data-job-id="${escapeHtml(job.id)}">
+      <div
+        class="task-item${active}"
+        data-job-id="${escapeHtml(job.id)}"
+        role="button"
+        tabindex="0"
+        title="${escapeHtml(name)}"
+        aria-label="${escapeHtml(cardLabel)}"
+      >
         <div class="task-row">
-          <div class="task-name">${escapeHtml(job.media_name || 'input.media')}</div>
-          <span class="${statusClass(job.status)}">${statusLabel(job.status)}</span>
+          <div class="task-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
+          <span class="${statusClass(job.status)}">${escapeHtml(status)}</span>
         </div>
-        <div class="task-id meta">${escapeHtml(job.id)}</div>
-        <div class="meta">${escapeHtml(tokenUsageSummary(job))}</div>
+        <div class="task-summary meta">${escapeHtml(tokenUsageSummary(job))}</div>
         ${warning ? `<div class="warning">${escapeHtml(warning)}</div>` : ''}
+        ${timeParts.length ? `<div class="task-time meta">${timeParts.join('')}</div>` : ''}
         <div class="task-foot">
-          <div class="progress task-progress"><div class="bar" style="width:${percent}%"></div></div>
+          <div class="task-progress-wrap">
+            <div
+              class="progress task-progress"
+              role="progressbar"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="${percent}"
+            ><div class="bar" style="width:${percent}%"></div></div>
+            <span class="meta">${percent}%</span>
+          </div>
           ${canDelete ? `<button class="small ghost" data-delete-id="${escapeHtml(job.id)}">${escapeHtml(t('actions.deleteJob'))}</button>` : ''}
         </div>
       </div>`;
   }).join('');
 }
 
-async function selectJob(jobId) {
+async function restoreInitialSelection(linkedJobId) {
+  if (linkedJobId) {
+    const linkedJobExists = jobs.some((job) => job.id === linkedJobId);
+    if (linkedJobExists) {
+      return selectJob(linkedJobId, {
+        syncUrl: false,
+        fallbackOnMissing: true,
+      });
+    }
+    replaceSelectedJobUrl(null);
+  }
+  if (jobs.length) return selectJob(jobs[0].id);
+  return false;
+}
+
+async function recoverFromMissingJob() {
+  currentJob = null;
+  replaceSelectedJobUrl(null);
+  await refreshJobs({ keepSelection: true });
+  if (jobs.length) return selectJob(jobs[0].id);
+  showImportView({ clearDraft: true });
+  return false;
+}
+
+async function selectJob(jobId, options = {}) {
   const local = jobs.find((job) => job.id === jobId);
   currentJob = local || currentJob;
   renderJobList();
   const res = await fetch(apiUrl(`api/jobs/${jobId}`), { cache: 'no-store' });
   if (!res.ok) {
+    if (res.status === 404 && options.fallbackOnMissing) {
+      return recoverFromMissingJob();
+    }
     await refreshJobs();
-    return;
+    replaceSelectedJobUrl(currentJob ? currentJob.id : null);
+    return false;
   }
   currentJob = await res.json();
   renderCurrentJob(currentJob);
+  if (options.syncUrl !== false) replaceSelectedJobUrl(currentJob.id);
+  return true;
 }
 
 async function selectJobFromUser(jobId) {
-  if (currentJob && currentJob.id === jobId) return;
+  if (currentJob && currentJob.id === jobId) {
+    replaceSelectedJobUrl(jobId);
+    return;
+  }
   if (!confirmDiscardUnsavedChanges()) return;
   setEditorDirty(false);
-  await selectJob(jobId);
+  await selectJob(jobId, { fallbackOnMissing: true });
+}
+
+async function restoreSelectionFromUrl() {
+  const linkedJobId = selectedJobIdFromUrl();
+  if ((currentJob && currentJob.id || null) === linkedJobId) return;
+  if (!confirmDiscardUnsavedChanges()) {
+    replaceSelectedJobUrl(currentJob ? currentJob.id : null);
+    return;
+  }
+  setEditorDirty(false);
+  if (!linkedJobId) {
+    showImportView({ clearDraft: true });
+    return;
+  }
+  await selectJob(linkedJobId, {
+    syncUrl: false,
+    fallbackOnMissing: true,
+  });
 }
 
 function renderCurrentJob(job, options = {}) {
@@ -754,6 +1039,7 @@ function showImportView(options = {}) {
     renderSelectedFileInfo(null);
   }
   currentJob = null;
+  replaceSelectedJobUrl(null);
   setEditorDirty(false);
   clearEditorHistory();
   if (!options.preserveError) clearImportError();
@@ -797,7 +1083,7 @@ function renderSelectedFileInfo(file) {
     return;
   }
   selectedFileInfoEl.textContent = t('fields.fileDetails', {
-    name: file.name || 'input.media',
+    name: file.name || t('common.unknownMedia'),
     size: formatFileSize(file.size),
     type: file.type || t('fields.unknownFileType'),
   });
@@ -881,26 +1167,71 @@ function setProcessProgress(percent) {
   const value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
   processBarEl.style.width = `${value}%`;
   processProgressEl.setAttribute('aria-valuenow', String(value));
+  processProgressEl.setAttribute('aria-valuetext', `${value}%`);
+}
+
+function localizedJobError(error) {
+  const detail = String(error || '');
+  if (!detail) return '';
+  if (detail === 'Interrupted by previous server shutdown.') {
+    return t('jobs.error.interruptedServer');
+  }
+  const renderError = detail.match(/^Render failed:\s*(.*)$/is);
+  if (renderError) {
+    return t('jobs.error.renderFailed', { detail: renderError[1] || detail });
+  }
+  if (detail === 'Media file is missing.') {
+    return t('jobs.error.mediaMissing');
+  }
+  if (/^Media file does not exist:/i.test(detail)) {
+    return t('jobs.error.mediaFile', { detail });
+  }
+  if (/CUDA out of memory|OutOfMemory(?:Error)?|not enough memory/i.test(detail)) {
+    return t('jobs.error.outOfMemory', { detail });
+  }
+  if (/Failed to connect to vLLM|vLLM request failed/i.test(detail)) {
+    return t('jobs.error.modelService', { detail });
+  }
+  if (/Prompt\/audio sequence exceeds max_length|context length|maximum context length/i.test(detail)) {
+    return t('jobs.error.contextOverflow', { detail });
+  }
+  if (
+    /(?:model|processor|checkpoint).*(?:not found|does not exist|could not be found|failed to load)/i.test(detail)
+    || /(?:failed to load|could not load).*(?:model|processor|checkpoint)/i.test(detail)
+  ) {
+    return t('jobs.error.modelLoadFailed', { detail });
+  }
+  if (/No audio stream found|No decodable audio|Unable to decode audio|ffmpeg.*not available/i.test(detail)) {
+    return t('jobs.error.audioProcessingFailed', { detail });
+  }
+  if (
+    /FileNotFoundError|No such file or directory/i.test(detail)
+    || /(?:media|file|path).*(?:not found|does not exist)/i.test(detail)
+  ) {
+    return t('jobs.error.fileFailed', { detail });
+  }
+  return t('jobs.error.generic', { detail });
 }
 
 function showProcessing(job) {
   const running = RUNNING_STATES.has(job.status);
   const rerunnable = job.status === 'failed' || job.status === 'cancelled';
+  const percent = jobProgressPercent(job);
   processTitleEl.textContent = t(
     job.status === 'failed'
       ? 'processing.failed'
       : job.status === 'cancelled'
         ? 'processing.cancelled'
-        : 'processing.transcribing'
+        : statusLabel(job.status)
   );
-  processNameEl.textContent = job.media_name || 'input.media';
+  processNameEl.textContent = jobDisplayName(job);
   processMetaEl.textContent = job.status === 'cancelled'
     ? t('processing.cancelledDetail')
-    : jobSummary(job);
-  setProcessProgress((job.progress || 0) * 100);
+    : t('processing.summary', { percent, detail: jobSummary(job) });
+  setProcessProgress(percent);
   processErrorEl.textContent = job.status === 'cancelled'
     ? ''
-    : job.error || truncationWarning(job);
+    : localizedJobError(job.error) || truncationWarning(job);
   cancelUploadBtn.classList.add('is-hidden');
   cancelUploadBtn.disabled = true;
   deleteCurrentBtn.classList.remove('is-hidden');
@@ -1004,13 +1335,13 @@ function syncPreviewMode(job) {
 }
 
 function updateEditorChrome(job, options = {}) {
-  selectedNameEl.textContent = job.media_name || 'input.media';
+  selectedNameEl.textContent = jobDisplayName(job);
   taskStatusEl.textContent = statusLabel(job.status);
   taskStatusEl.className = statusClass(job.status);
   taskUsageEl.textContent = tokenUsageSummary(job);
   taskParamsEl.textContent = parameterSummary(job);
   if (!options.preserveNotice) {
-    if (job.error) setTaskNotice(job.error, 'error');
+    if (job.error) setJobErrorNotice(job.error, 'error');
     else if (truncationWarning(job)) setTaskNoticeKey('notice.truncatedShort', 'warning');
     else setTaskNotice('', '');
   }
@@ -1026,6 +1357,11 @@ function updateEditorChrome(job, options = {}) {
 
 function setTaskNotice(message, kind) {
   taskNoticeDescriptor = message ? { message, kind: kind || '' } : null;
+  renderTaskNotice();
+}
+
+function setJobErrorNotice(detail, kind = 'error') {
+  taskNoticeDescriptor = detail ? { jobError: detail, kind } : null;
   renderTaskNotice();
 }
 
@@ -1045,9 +1381,11 @@ function renderTaskNotice() {
     ? ''
     : descriptor.messageKey
       ? t(descriptor.messageKey, descriptor.params)
-      : descriptor.fallbackKey
-        ? localizedError(descriptor.data, descriptor.fallbackKey)
-        : descriptor.message;
+      : descriptor.jobError
+        ? localizedJobError(descriptor.jobError)
+        : descriptor.fallbackKey
+          ? localizedError(descriptor.data, descriptor.fallbackKey)
+          : descriptor.message;
   taskNoticeEl.textContent = message || '';
   taskNoticeEl.className = 'task-notice ' + (descriptor ? descriptor.kind : '');
   taskNoticeEl.classList.toggle('is-hidden', !message);
@@ -1064,10 +1402,11 @@ function showRerunDraft(job) {
   const currentMax = Number(usage.max_new_tokens || inference.max_new_tokens || 0);
   rerunDraftJob = job;
   currentJob = null;
+  replaceSelectedJobUrl(null);
   importTitleEl.textContent = t('rerun.title');
   fileInput.value = '';
   fileInput.disabled = true;
-  rerunSourceEl.textContent = t('rerun.source', { name: job.media_name || 'input.media' });
+  rerunSourceEl.textContent = t('rerun.source', { name: jobDisplayName(job) });
   promptInput.value = inference.prompt || '';
   maxNewTokensInput.value = usage.possibly_truncated && currentMax > 0
     ? Math.max(currentMax * 2, currentMax + 512)
@@ -1249,6 +1588,7 @@ function collectUploadForm(file) {
 async function enterCreatedJob(job) {
   currentJob = job;
   jobs = [job, ...jobs.filter((item) => item.id !== job.id)];
+  replaceSelectedJobUrl(job.id);
   renderJobList();
   if (EDIT_STATES.has(job.status)) await showEditor(job);
   else showProcessing(job);
@@ -1304,7 +1644,7 @@ async function startRerunDraft() {
     decoding: decodingSelect.value,
   };
   if (temperatureInput.value) payload.temperature = Number(temperatureInput.value);
-  const submission = beginSubmission('rerun', source.media_name || 'input.media');
+  const submission = beginSubmission('rerun', jobDisplayName(source));
   let failure = null;
   try {
     const job = await requestJsonWithXhr({
@@ -1335,7 +1675,7 @@ async function deleteJob(jobId) {
   const job = jobs.find((item) => item.id === jobId);
   if (job && RUNNING_STATES.has(job.status)) return;
   const targetJob = job || (currentJob && currentJob.id === jobId ? currentJob : null);
-  const name = (targetJob && targetJob.media_name) || jobId || 'input.media';
+  const name = targetJob ? jobDisplayName(targetJob) : jobId || t('common.unknownMedia');
   const hasUnsavedChanges = currentJob && currentJob.id === jobId && editorDirty;
   const messageKey = hasUnsavedChanges
     ? 'confirm.deleteJobWithUnsavedChanges'
@@ -2406,16 +2746,35 @@ function renderDownloads(status) {
   ).join('');
 }
 
-function jobSummary(job) {
+function decodingLabel(decoding) {
+  const value = String(decoding || '');
+  const key = `decoding.${value}`;
+  const label = t(key);
+  return label === key ? value : label;
+}
+
+function inferenceSummary(job) {
   const inference = job.inference || {};
-  const temp = inference.temperature ? (' · temp ' + inference.temperature) : '';
-  return tokenUsageSummary(job) + ' · ' + inference.window_seconds + 's/' + inference.overlap_seconds + 's · max_len ' + inference.max_length + ' · ' + inference.decoding + temp;
+  const parts = [];
+  const windowValue = inference.window_seconds == null ? '—' : inference.window_seconds;
+  const overlapValue = inference.overlap_seconds == null ? '—' : inference.overlap_seconds;
+  const maxLengthValue = inference.max_length == null ? '—' : inference.max_length;
+  parts.push(t('jobs.inference.window', { value: windowValue }));
+  parts.push(t('jobs.inference.overlap', { value: overlapValue }));
+  parts.push(t('jobs.inference.maxLength', { value: maxLengthValue }));
+  if (inference.decoding) parts.push(decodingLabel(inference.decoding));
+  if (inference.temperature != null) {
+    parts.push(t('jobs.inference.temperature', { value: inference.temperature }));
+  }
+  return parts.join(' · ');
+}
+
+function jobSummary(job) {
+  return tokenUsageSummary(job) + ' · ' + inferenceSummary(job);
 }
 
 function parameterSummary(job) {
-  const inference = job.inference || {};
-  const temp = inference.temperature ? (' · temp ' + inference.temperature) : '';
-  return (inference.window_seconds || '?') + 's window / ' + (inference.overlap_seconds || 0) + 's overlap · max_len ' + inference.max_length + ' · ' + inference.decoding + temp;
+  return inferenceSummary(job);
 }
 
 function tokenUsageSummary(job) {
@@ -2450,7 +2809,7 @@ function statusClass(status) {
 function statusLabel(status) {
   const key = `status.${status}`;
   const label = t(key);
-  return label === key ? status : label;
+  return label === key ? t('status.unknown', { status }) : label;
 }
 
 function refreshLocalizedUI() {
@@ -2463,7 +2822,7 @@ function refreshLocalizedUI() {
 
   if (rerunDraftJob) {
     importTitleEl.textContent = t('rerun.title');
-    rerunSourceEl.textContent = t('rerun.source', { name: rerunDraftJob.media_name || 'input.media' });
+    rerunSourceEl.textContent = t('rerun.source', { name: jobDisplayName(rerunDraftJob) });
     uploadBtn.textContent = t('actions.startRerun');
   } else {
     importTitleEl.textContent = t('actions.importMedia');
@@ -2514,4 +2873,7 @@ setSaveState('saved', 'save.saved');
 renderSelectedFileInfo(fileInput.files[0]);
 updateUploadButtonState();
 refreshRuntime();
-refreshJobs({ selectLatest: true });
+refreshJobs({
+  selectLatest: true,
+  linkedJobId: selectedJobIdFromUrl(),
+});

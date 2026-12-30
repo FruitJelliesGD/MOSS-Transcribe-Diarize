@@ -44,6 +44,45 @@
         </div>
         <button id="newTask" class="primary sidebar-primary" data-i18n="actions.importMedia">导入媒体</button>
       </div>
+      <div
+        class="task-controls"
+        role="search"
+        data-i18n-aria-label="jobs.searchLabel"
+        aria-label="搜索和筛选任务"
+      >
+        <input
+          id="jobSearch"
+          type="search"
+          autocomplete="off"
+          placeholder="搜索媒体名或任务 ID"
+          data-i18n-placeholder="jobs.searchPlaceholder"
+          data-i18n-aria-label="jobs.searchLabel"
+          aria-label="搜索媒体名或任务 ID"
+        />
+        <div class="task-filter-row">
+          <select
+            id="jobStatusFilter"
+            data-i18n-aria-label="jobs.statusFilterLabel"
+            aria-label="按状态筛选"
+          >
+            <option value="all" data-i18n="jobs.filter.all">全部状态</option>
+            <option value="running" data-i18n="jobs.filter.running">运行中</option>
+            <option value="waiting_review" data-i18n="status.waiting_review">待校对</option>
+            <option value="done" data-i18n="status.done">已完成</option>
+            <option value="failed" data-i18n="status.failed">失败</option>
+            <option value="cancelled" data-i18n="status.cancelled">已取消</option>
+          </select>
+          <select
+            id="jobSort"
+            data-i18n-aria-label="jobs.sortLabel"
+            aria-label="任务排序"
+          >
+            <option value="updated_desc" data-i18n="jobs.sort.updatedDesc">最近更新</option>
+            <option value="created_desc" data-i18n="jobs.sort.createdDesc">最近创建</option>
+            <option value="name_asc" data-i18n="jobs.sort.nameAsc">名称 A–Z</option>
+          </select>
+        </div>
+      </div>
       <div class="sidebar-toggle-zone">
         <button id="sidebarToggle" class="sidebar-toggle" type="button" aria-label="收起任务栏" title="收起任务栏"></button>
       </div>
@@ -96,7 +135,10 @@
               <div class="row" style="margin-top:10px">
                 <div>
                   <label for="decoding" data-i18n="inference.decoding">解码</label>
-                  <select id="decoding"><option value="greedy">greedy</option><option value="sample">sample</option></select>
+                  <select id="decoding">
+                    <option value="greedy" data-i18n="decoding.greedy">贪心解码</option>
+                    <option value="sample" data-i18n="decoding.sample">采样解码</option>
+                  </select>
                 </div>
                 <div>
                   <label for="temperature" data-i18n="inference.temperature">温度</label>
