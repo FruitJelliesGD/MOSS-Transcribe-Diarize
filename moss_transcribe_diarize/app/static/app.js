@@ -64,6 +64,26 @@ const modelInfoEl = document.querySelector('#modelinfo');
 const audioOnlyNoticeEl = document.querySelector('#audioOnlyNotice');
 const tbody = document.querySelector('#segments');
 const speakerMapEl = document.querySelector('#speakerMap');
+const undoSubtitleBtn = document.querySelector('#undoSubtitle');
+const redoSubtitleBtn = document.querySelector('#redoSubtitle');
+const addSegmentBtn = document.querySelector('#addSegment');
+const deleteSegmentBtn = document.querySelector('#deleteSegment');
+const splitSegmentBtn = document.querySelector('#splitSegment');
+const mergeSegmentBtn = document.querySelector('#mergeSegment');
+const startAtPlaybackBtn = document.querySelector('#startAtPlayback');
+const endAtPlaybackBtn = document.querySelector('#endAtPlayback');
+const followPlaybackToggle = document.querySelector('#followPlayback');
+const subtitleFindInput = document.querySelector('#subtitleFind');
+const subtitleReplaceInput = document.querySelector('#subtitleReplace');
+const findPreviousBtn = document.querySelector('#findPrevious');
+const findNextBtn = document.querySelector('#findNext');
+const replaceOneBtn = document.querySelector('#replaceOne');
+const replaceAllBtn = document.querySelector('#replaceAll');
+const editorStatusEl = document.querySelector('#editorStatus');
+const editorValidationEl = document.querySelector('#editorValidation');
+const batchSpeakerTarget = document.querySelector('#batchSpeakerTarget');
+const batchSpeakerReplacement = document.querySelector('#batchSpeakerReplacement');
+const batchSpeakerApplyBtn = document.querySelector('#batchSpeakerApply');
 const videoStage = document.querySelector('#videoStage');
 const videoShell = document.querySelector('.video-shell');
 const preview = document.querySelector('#preview');
@@ -81,6 +101,7 @@ let refreshJobsSequence = 0;
 let ffmpegAvailable = false;
 let activeSegmentIndex = -1;
 let activeSegmentIndexesKey = null;
+let selectedSegmentIndex = -1;
 let assPlayRes = { x: 1920, y: 1080 };
 let layoutFitFrame = 0;
 let editorDirty = false;
@@ -100,6 +121,13 @@ let taskNoticeDescriptor = null;
 let activeSubmission = null;
 const assFontLineHeightFactor = 1.448;
 const speakerPalette = ['#ffffff', '#ffe75b', '#8ff286', '#ffa7bb', '#ffd700', '#6bb5ff', '#db8eff', '#d8d8d8'];
+const EDITOR_HISTORY_LIMIT = 60;
+let editorHistory = [];
+let editorHistoryIndex = -1;
+let savedEditorKey = '';
+let searchCursor = null;
+let editorStatusDescriptor = null;
+let editingTableRenderInProgress = false;
 
 class SubmissionError extends Error {
   constructor(fallbackKey, data = null) {
@@ -278,9 +306,118 @@ function setEditorDirty(dirty) {
   else setSaveState('saved', 'save.saved');
 }
 
-function markEditorDirty() {
+function cloneSpeakerNames(names = speakerNameMap) {
+  return Object.fromEntries(
+    Object.entries(names || {})
+      .map(([speaker, name]) => [String(speaker), String(name || '').trim()])
+      .filter(([speaker, name]) => speaker && name)
+  );
+}
+
+function parseSegmentTimeInput(input) {
+  const raw = input ? String(input.value).trim() : '';
+  return raw ? Number(raw) : Number.NaN;
+}
+
+function captureEditorSnapshot() {
+  const inputNames = collectSpeakerNames();
+  return {
+    segments: collectSegments(),
+    speakerNames: cloneSpeakerNames({ ...speakerNameMap, ...inputNames }),
+  };
+}
+
+function editorSnapshotKey(snapshot) {
+  const speakerNames = cloneSpeakerNames(snapshot.speakerNames);
+  return JSON.stringify({
+    segments: snapshot.segments.map((segment) => ({
+      id: String(segment.id || ''),
+      start: Number.isFinite(Number(segment.start)) ? Number(segment.start) : null,
+      end: Number.isFinite(Number(segment.end)) ? Number(segment.end) : null,
+      speaker: String(segment.speaker || ''),
+      text: String(segment.text || ''),
+    })),
+    speakerNames: Object.keys(speakerNames).sort().map((speaker) => [speaker, speakerNames[speaker]]),
+  });
+}
+
+function currentEditorDomKey() {
+  return JSON.stringify({
+    content: editorSnapshotKey(captureEditorSnapshot()),
+    style: collectSubtitleStyle(),
+  });
+}
+
+function updateEditorHistoryControls() {
+  undoSubtitleBtn.disabled = !currentJob || editorHistoryIndex <= 0;
+  redoSubtitleBtn.disabled = !currentJob || editorHistoryIndex < 0 || editorHistoryIndex >= editorHistory.length - 1;
+  updateSegmentActionControls();
+}
+
+function updateSegmentActionControls() {
+  const rows = tbody.querySelectorAll('tr');
+  const targetIndex = currentSelectedSegmentIndex();
+  const hasTarget = targetIndex >= 0 && targetIndex < rows.length;
+  deleteSegmentBtn.disabled = !currentJob || !hasTarget;
+  splitSegmentBtn.disabled = !currentJob || !hasTarget;
+  startAtPlaybackBtn.disabled = !currentJob || !hasTarget;
+  endAtPlaybackBtn.disabled = !currentJob || !hasTarget;
+  mergeSegmentBtn.disabled = !currentJob || !hasTarget || targetIndex + 1 >= rows.length;
+  addSegmentBtn.disabled = !currentJob;
+  const hasSpeaker = currentJob && batchSpeakerTarget.options.length > 0;
+  batchSpeakerTarget.disabled = !hasSpeaker;
+  batchSpeakerReplacement.disabled = !hasSpeaker;
+  batchSpeakerApplyBtn.disabled = !hasSpeaker;
+}
+
+function recordEditorHistory(snapshot = captureEditorSnapshot()) {
+  const key = editorSnapshotKey(snapshot);
+  const current = editorHistory[editorHistoryIndex];
+  if (current && editorSnapshotKey(current) === key) {
+    updateEditorHistoryControls();
+    return false;
+  }
+  if (editorHistoryIndex < editorHistory.length - 1) {
+    editorHistory = editorHistory.slice(0, editorHistoryIndex + 1);
+  }
+  editorHistory.push({
+    segments: snapshot.segments.map((segment) => ({ ...segment })),
+    speakerNames: cloneSpeakerNames(snapshot.speakerNames),
+  });
+  if (editorHistory.length > EDITOR_HISTORY_LIMIT) {
+    editorHistory = editorHistory.slice(-EDITOR_HISTORY_LIMIT);
+  }
+  editorHistoryIndex = editorHistory.length - 1;
+  updateEditorHistoryControls();
+  return true;
+}
+
+function commitPendingEditorHistory() {
+  if (editingTableRenderInProgress) return false;
+  return recordEditorHistory(captureEditorSnapshot());
+}
+
+function resetEditorHistory() {
+  const snapshot = captureEditorSnapshot();
+  editorHistory = [snapshot];
+  editorHistoryIndex = 0;
+  savedEditorKey = currentEditorDomKey();
+  updateEditorHistoryControls();
+}
+
+function clearEditorHistory() {
+  editorHistory = [];
+  editorHistoryIndex = -1;
+  savedEditorKey = '';
+  searchCursor = null;
+  editorStatusDescriptor = null;
+  renderEditorStatus();
+  updateEditorHistoryControls();
+}
+
+function syncEditorDirtyFromDOM() {
   if (!currentJob) return;
-  setEditorDirty(true);
+  setEditorDirty(currentEditorDomKey() !== savedEditorKey);
 }
 
 function confirmDiscardUnsavedChanges() {
@@ -378,6 +515,36 @@ renderBtn.addEventListener('click', async () => {
   }
 });
 
+undoSubtitleBtn.addEventListener('click', undoEditor);
+redoSubtitleBtn.addEventListener('click', redoEditor);
+addSegmentBtn.addEventListener('click', addSegment);
+deleteSegmentBtn.addEventListener('click', deleteSelectedSegment);
+splitSegmentBtn.addEventListener('click', splitSelectedSegmentAtPlayback);
+mergeSegmentBtn.addEventListener('click', mergeSelectedWithNext);
+startAtPlaybackBtn.addEventListener('click', () => setSelectedSegmentTime('start'));
+endAtPlaybackBtn.addEventListener('click', () => setSelectedSegmentTime('end'));
+followPlaybackToggle.addEventListener('change', () => {
+  if (!followPlaybackToggle.checked) return;
+  syncActiveSegment(undefined, false);
+  const tr = tbody.querySelectorAll('tr')[activeSegmentIndex];
+  if (tr) scrollSegmentRowIntoView(tr);
+});
+subtitleFindInput.addEventListener('input', () => {
+  searchCursor = null;
+  clearSearchMatchHighlight();
+  setEditorStatus(null);
+});
+subtitleFindInput.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  findSubtitleMatch(event.shiftKey ? -1 : 1);
+});
+findPreviousBtn.addEventListener('click', () => findSubtitleMatch(-1));
+findNextBtn.addEventListener('click', () => findSubtitleMatch(1));
+replaceOneBtn.addEventListener('click', replaceCurrentSubtitleMatch);
+replaceAllBtn.addEventListener('click', replaceAllSubtitleMatches);
+batchSpeakerApplyBtn.addEventListener('click', replaceSpeakerEverywhere);
+
 rerunBtn.addEventListener('click', () => {
   if (currentJob) openRerunDraftFromUser(currentJob);
 });
@@ -416,46 +583,86 @@ if ('ResizeObserver' in window) {
   }
 }
 tbody.addEventListener('input', (event) => {
-  markEditorDirty();
+  syncEditorDirtyFromDOM();
+  searchCursor = null;
   if (event.target.classList.contains('text')) {
     const tr = event.target.closest('tr');
     resizeSegmentTextarea(event.target, tr && tr.classList.contains('active'));
   }
   if (event.target.classList.contains('start') || event.target.classList.contains('end')) {
+    validateEditorSegments();
     syncActiveSegment(undefined, true);
   }
   else {
-    if (event.target.classList.contains('speaker')) renderSpeakerMap(collectSegments());
+    if (event.target.classList.contains('speaker')) {
+      renderSpeakerMap(collectSegments());
+      updateSegmentActionControls();
+    }
     const tr = event.target.closest('tr');
     const rowIndex = tr ? Number(tr.dataset.index) : -1;
     const segments = collectSegments();
     updateSubtitlePreview(segments, rowIndex === activeSegmentIndex ? [rowIndex] : undefined);
   }
 });
-tbody.addEventListener('change', markEditorDirty);
+tbody.addEventListener('change', () => {
+  commitPendingEditorHistory();
+  syncEditorDirtyFromDOM();
+});
+tbody.addEventListener('focusout', () => {
+  if (editingTableRenderInProgress) return;
+  commitPendingEditorHistory();
+  syncEditorDirtyFromDOM();
+});
 speakerMapEl.addEventListener('input', () => {
   syncSpeakerNameInputs();
-  markEditorDirty();
+  renderBatchSpeakerOptions(collectSegments());
+  syncEditorDirtyFromDOM();
   updateSubtitlePreview();
+});
+speakerMapEl.addEventListener('focusout', () => {
+  commitPendingEditorHistory();
+  syncEditorDirtyFromDOM();
 });
 tbody.addEventListener('focusin', (event) => {
   const tr = event.target.closest('tr');
   if (!tr) return;
   const rowIndex = Number(tr.dataset.index);
+  setSelectedSegment(rowIndex);
   setActiveSegment(rowIndex, false, [rowIndex]);
   resizeSegmentRow(tr, true);
   updateSubtitlePreview(collectSegments(), [rowIndex]);
 });
 for (const id of ['fontSize', 'marginV', 'showSpeaker', 'speakerColors']) {
   document.querySelector('#' + id).addEventListener('input', () => {
-    markEditorDirty();
+    syncEditorDirtyFromDOM();
     updateSubtitlePreview();
   });
   document.querySelector('#' + id).addEventListener('change', () => {
-    markEditorDirty();
+    syncEditorDirtyFromDOM();
     updateSubtitlePreview();
   });
 }
+
+document.addEventListener('keydown', (event) => {
+  if (workbench.classList.contains('is-hidden')) return;
+  if (!event.ctrlKey && !event.metaKey) return;
+  const key = String(event.key || '').toLowerCase();
+  const canvasTarget = event.target instanceof Element ? event.target : null;
+  const editingNativeText = canvasTarget && (
+    canvasTarget.matches('input, textarea, select')
+    || canvasTarget.isContentEditable
+    || canvasTarget.closest('input, textarea, select, [contenteditable="true"]')
+  );
+  if (editingNativeText) return;
+  if (key === 'z') {
+    event.preventDefault();
+    if (event.shiftKey) redoEditor();
+    else undoEditor();
+  } else if (key === 'y') {
+    event.preventDefault();
+    redoEditor();
+  }
+});
 
 async function refreshJobs(options = {}) {
   const sequence = ++refreshJobsSequence;
@@ -548,6 +755,7 @@ function showImportView(options = {}) {
   }
   currentJob = null;
   setEditorDirty(false);
+  clearEditorHistory();
   if (!options.preserveError) clearImportError();
   setVisible(importView);
   renderJobList();
@@ -1149,6 +1357,7 @@ async function deleteJob(jobId) {
     tbody.innerHTML = '';
     downloads.innerHTML = '';
     setEditorDirty(false);
+    clearEditorHistory();
     showImportView({ clearDraft: true });
   }
   await refreshJobs({ keepSelection: true });
@@ -1192,6 +1401,14 @@ async function cancelJob(jobId, button) {
 
 async function saveSegments() {
   if (!currentJob) return false;
+  commitPendingEditorHistory();
+  syncEditorDirtyFromDOM();
+  if (!validateEditorSegments({ focusFirst: true })) {
+    setTaskNoticeKey('validation.saveBlocked', 'error');
+    setSaveState('error', 'save.invalid');
+    saveBtn.disabled = false;
+    return false;
+  }
   if (!editorDirty) return true;
   setSaveState('saving', 'save.saving');
   const segments = collectSegments();
@@ -1209,7 +1426,7 @@ async function saveSegments() {
       return false;
     }
     setTaskNotice('', '');
-    renderSegments(data.segments);
+    renderSegments(data.segments, { syncSpeakerNames: false });
     setEditorDirty(false);
     saveStatusEl.textContent = t('save.saved');
     saveStatusTimer = setTimeout(() => {
@@ -1226,10 +1443,12 @@ async function saveSegments() {
 }
 
 async function loadSegments(jobId) {
+  clearEditorHistory();
   const res = await fetch(apiUrl(`api/jobs/${jobId}/segments`));
   const data = await res.json();
-  renderSegments(data.segments || []);
+  renderSegments(data.segments || [], { syncSpeakerNames: false });
   setEditorDirty(false);
+  resetEditorHistory();
 }
 
 function ensurePolling() {
@@ -1285,11 +1504,13 @@ function syncSpeakerNameInputs() {
   }
 }
 
-function renderSpeakerMap(segments) {
-  syncSpeakerNameInputs();
+function renderSpeakerMap(segments, options = {}) {
+  if (options.syncSpeakerNames !== false) syncSpeakerNameInputs();
   const speakers = [...new Set(segments.map((segment) => segment.speaker).filter(Boolean))].sort();
   if (!speakers.length) {
     speakerMapEl.innerHTML = `<div class="meta">${escapeHtml(t('speaker.none'))}</div>`;
+    renderBatchSpeakerOptions(segments);
+    updateSegmentActionControls();
     return;
   }
   speakerMapEl.innerHTML = speakers.map((speaker) => {
@@ -1300,6 +1521,23 @@ function renderSpeakerMap(segments) {
         <input type="text" data-speaker="${escapeHtml(speaker)}" value="${escapeHtml(name)}" placeholder="${escapeHtml(t('speaker.displayName'))}">
       </div>`;
   }).join('');
+  renderBatchSpeakerOptions(segments);
+  updateSegmentActionControls();
+}
+
+function renderBatchSpeakerOptions(segments) {
+  const selected = batchSpeakerTarget.value;
+  const speakers = [...new Set(segments.map((segment) => segment.speaker).filter(Boolean))].sort();
+  batchSpeakerTarget.replaceChildren();
+  for (const speaker of speakers) {
+    const option = document.createElement('option');
+    const name = speakerNameMap[speaker] || '';
+    option.value = speaker;
+    option.textContent = name && name !== speaker ? `${speaker} · ${name}` : speaker;
+    batchSpeakerTarget.appendChild(option);
+  }
+  if (speakers.includes(selected)) batchSpeakerTarget.value = selected;
+  else if (speakers.length) batchSpeakerTarget.value = speakers[0];
 }
 
 function speakerDisplayName(speaker) {
@@ -1307,35 +1545,53 @@ function speakerDisplayName(speaker) {
   return names[speaker] || speakerNameMap[speaker] || speaker;
 }
 
-function renderSegments(segments) {
-  tbody.innerHTML = '';
-  activeSegmentIndex = -1;
-  activeSegmentIndexesKey = null;
-  for (const [index, segment] of segments.entries()) {
-    const tr = document.createElement('tr');
-    tr.dataset.id = segment.id;
-    tr.dataset.index = String(index);
-    tr.innerHTML = `
-      <td><input class="start" type="number" min="0" step="0.01" value="${segment.start}"></td>
-      <td><input class="end" type="number" min="0" step="0.01" value="${segment.end}"></td>
-      <td><input class="speaker" type="text" value="${escapeHtml(segment.speaker)}"></td>
-      <td><textarea class="text" rows="1">${escapeHtml(segment.text)}</textarea></td>
-    `;
-    tr.addEventListener('click', (event) => {
-      if (event.target.closest('input, textarea')) return;
-      const rowIndex = Number(tr.dataset.index);
-      const start = Number(tr.querySelector('.start').value);
-      if (Number.isFinite(start)) preview.currentTime = Math.max(0, start);
-      const latestSegments = collectSegments();
-      const activeIndexes = activeSegmentIndexesAt(Number(preview.currentTime || 0), latestSegments);
-      setActiveSegment(rowIndex, false, activeIndexes.includes(rowIndex) ? activeIndexes : [rowIndex]);
-      updateSubtitlePreview(latestSegments, activeIndexes.includes(rowIndex) ? activeIndexes : [rowIndex]);
-    });
-    tbody.appendChild(tr);
-    resizeSegmentRow(tr, false);
+function renderSegments(segments, options = {}) {
+  editingTableRenderInProgress = true;
+  try {
+    tbody.innerHTML = '';
+    activeSegmentIndex = -1;
+    activeSegmentIndexesKey = null;
+    selectedSegmentIndex = -1;
+    for (const [index, segment] of segments.entries()) {
+      const tr = document.createElement('tr');
+      tr.dataset.id = segment.id;
+      tr.dataset.index = String(index);
+      tr.innerHTML = `
+        <td class="time-cell">
+          <input class="start" type="number" min="0" step="0.01" value="${escapeHtml(formatEditableTime(segment.start))}" aria-label="${escapeHtml(t('segments.start'))} ${index + 1}">
+          <span class="timecode" aria-hidden="true"></span>
+        </td>
+        <td class="time-cell">
+          <input class="end" type="number" min="0" step="0.01" value="${escapeHtml(formatEditableTime(segment.end))}" aria-label="${escapeHtml(t('segments.end'))} ${index + 1}">
+          <span class="timecode" aria-hidden="true"></span>
+        </td>
+        <td><input class="speaker" type="text" value="${escapeHtml(segment.speaker)}" aria-label="${escapeHtml(t('segments.speaker'))} ${index + 1}"></td>
+        <td class="subtitle-cell">
+          <textarea class="text" rows="1" aria-label="${escapeHtml(t('segments.subtitle'))} ${index + 1}">${escapeHtml(segment.text)}</textarea>
+          <div class="row-error" id="segmentError${index}"></div>
+        </td>
+      `;
+      tr.addEventListener('click', (event) => {
+        if (event.target.closest('input, textarea')) return;
+        const rowIndex = Number(tr.dataset.index);
+        setSelectedSegment(rowIndex);
+        const start = Number(tr.querySelector('.start').value);
+        if (Number.isFinite(start)) preview.currentTime = Math.max(0, start);
+        const latestSegments = collectSegments();
+        const activeIndexes = activeSegmentIndexesAt(Number(preview.currentTime || 0), latestSegments);
+        setActiveSegment(rowIndex, false, activeIndexes.includes(rowIndex) ? activeIndexes : [rowIndex]);
+        updateSubtitlePreview(latestSegments, activeIndexes.includes(rowIndex) ? activeIndexes : [rowIndex]);
+      });
+      tbody.appendChild(tr);
+      resizeSegmentRow(tr, false);
+    }
+    renderSpeakerMap(segments, options);
+    validateEditorSegments();
+    syncActiveSegment();
+    updateEditorHistoryControls();
+  } finally {
+    editingTableRenderInProgress = false;
   }
-  renderSpeakerMap(segments);
-  syncActiveSegment();
 }
 
 function resizeSegmentTextarea(textarea, expanded) {
@@ -1355,11 +1611,565 @@ function resizeSegmentRow(tr, expanded) {
 function collectSegments() {
   return [...tbody.querySelectorAll('tr')].map((tr, index) => ({
     id: tr.dataset.id || `seg_${String(index + 1).padStart(4, '0')}`,
-    start: Number(tr.querySelector('.start').value),
-    end: Number(tr.querySelector('.end').value),
+    start: parseSegmentTimeInput(tr.querySelector('.start')),
+    end: parseSegmentTimeInput(tr.querySelector('.end')),
     speaker: tr.querySelector('.speaker').value,
     text: tr.querySelector('.text').value
   }));
+}
+
+function formatEditableTime(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? String(number) : '';
+}
+
+function formatTimecode(value) {
+  if (!Number.isFinite(value) || value < 0) return '--:--.---';
+  const totalMilliseconds = Math.round(value * 1000);
+  const milliseconds = totalMilliseconds % 1000;
+  const totalSeconds = Math.floor(totalMilliseconds / 1000);
+  const seconds = totalSeconds % 60;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const minutes = totalMinutes % 60;
+  const hours = Math.floor(totalMinutes / 60);
+  const millisecondText = String(milliseconds).padStart(3, '0');
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${millisecondText}`;
+  }
+  return `${String(totalMinutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${millisecondText}`;
+}
+
+function validateSegmentRow(tr, index) {
+  const startInput = tr.querySelector('.start');
+  const endInput = tr.querySelector('.end');
+  const speakerInput = tr.querySelector('.speaker');
+  const textInput = tr.querySelector('.text');
+  const rowError = tr.querySelector('.row-error');
+  const start = parseSegmentTimeInput(startInput);
+  const end = parseSegmentTimeInput(endInput);
+  const startIsNumber = Number.isFinite(start);
+  const endIsNumber = Number.isFinite(end);
+  const issues = [];
+  let startInvalid = !startIsNumber || start < 0;
+  let endInvalid = !endIsNumber || end < 0;
+  if (!startIsNumber) issues.push('validation.startRequired');
+  else if (start < 0) issues.push('validation.startNonNegative');
+  if (!endIsNumber) issues.push('validation.endRequired');
+  else if (end < 0) issues.push('validation.endNonNegative');
+  if (startIsNumber && endIsNumber && start >= 0 && end >= 0 && end <= start) {
+    issues.push('validation.endAfterStart');
+    startInvalid = true;
+    endInvalid = true;
+  }
+  const invalid = issues.length > 0;
+  startInput.setAttribute('aria-label', `${t('segments.start')} ${index + 1}`);
+  endInput.setAttribute('aria-label', `${t('segments.end')} ${index + 1}`);
+  speakerInput.setAttribute('aria-label', `${t('segments.speaker')} ${index + 1}`);
+  textInput.setAttribute('aria-label', `${t('segments.subtitle')} ${index + 1}`);
+  tr.classList.toggle('invalid', invalid);
+  for (const input of [startInput, endInput]) {
+    if (!invalid) input.removeAttribute('aria-invalid');
+  }
+  if (startInvalid) startInput.setAttribute('aria-invalid', 'true');
+  if (endInvalid) endInput.setAttribute('aria-invalid', 'true');
+  if (invalid) {
+    startInput.setAttribute('aria-describedby', `segmentError${index}`);
+    endInput.setAttribute('aria-describedby', `segmentError${index}`);
+  } else {
+    startInput.removeAttribute('aria-describedby');
+    endInput.removeAttribute('aria-describedby');
+  }
+  startInput.closest('td').querySelector('.timecode').textContent = formatTimecode(start);
+  endInput.closest('td').querySelector('.timecode').textContent = formatTimecode(end);
+  rowError.textContent = issues.map((key) => t(key)).join(' · ');
+  return invalid;
+}
+
+function validateEditorSegments(options = {}) {
+  let invalidCount = 0;
+  let firstInvalidRow = -1;
+  for (const [index, tr] of [...tbody.querySelectorAll('tr')].entries()) {
+    if (validateSegmentRow(tr, index)) {
+      invalidCount += 1;
+      if (firstInvalidRow < 0) firstInvalidRow = index;
+    }
+  }
+  editorValidationEl.hidden = invalidCount === 0;
+  editorValidationEl.textContent = invalidCount
+    ? t('validation.invalidRowCount', { count: invalidCount })
+    : '';
+  if (invalidCount === 0 && taskNoticeDescriptor && taskNoticeDescriptor.messageKey === 'validation.saveBlocked') {
+    setTaskNotice('', '');
+  }
+  if (options.focusFirst && firstInvalidRow >= 0) {
+    const tr = tbody.querySelectorAll('tr')[firstInvalidRow];
+    setSelectedSegment(firstInvalidRow);
+    scrollSegmentRowIntoView(tr);
+    const focusTarget = tr.querySelector('[aria-invalid="true"]') || tr.querySelector('.start');
+    if (focusTarget) focusTarget.focus({ preventScroll: true });
+  }
+  return invalidCount === 0;
+}
+
+function renderEditorStatus() {
+  let message = '';
+  if (editorStatusDescriptor) {
+    message = editorStatusDescriptor.plural
+      ? tp(editorStatusDescriptor.key, editorStatusDescriptor.count, editorStatusDescriptor.params)
+      : t(editorStatusDescriptor.key, editorStatusDescriptor.params);
+  }
+  editorStatusEl.textContent = message;
+  editorStatusEl.classList.toggle('error', editorStatusDescriptor && editorStatusDescriptor.kind === 'error');
+}
+
+function setEditorStatus(key, params = {}, options = {}) {
+  editorStatusDescriptor = key ? {
+    key,
+    params,
+    plural: !!options.plural,
+    count: options.count,
+    kind: options.kind || '',
+  } : null;
+  renderEditorStatus();
+}
+
+function currentSelectedSegmentIndex() {
+  const rowCount = tbody.querySelectorAll('tr').length;
+  if (selectedSegmentIndex >= 0 && selectedSegmentIndex < rowCount) return selectedSegmentIndex;
+  if (activeSegmentIndex >= 0 && activeSegmentIndex < rowCount) return activeSegmentIndex;
+  return -1;
+}
+
+function setSelectedSegment(index) {
+  const rowCount = tbody.querySelectorAll('tr').length;
+  selectedSegmentIndex = index >= 0 && index < rowCount ? index : -1;
+  for (const tr of tbody.querySelectorAll('tr')) {
+    tr.classList.toggle('selected', Number(tr.dataset.index) === selectedSegmentIndex);
+  }
+  updateSegmentActionControls();
+}
+
+function clearSearchMatchHighlight() {
+  for (const tr of tbody.querySelectorAll('tr')) tr.classList.remove('search-match');
+}
+
+function selectSearchMatch(match) {
+  const tr = tbody.querySelectorAll('tr')[match.rowIndex];
+  if (!tr) return;
+  clearSearchMatchHighlight();
+  tr.classList.add('search-match');
+  setSelectedSegment(match.rowIndex);
+  setActiveSegment(match.rowIndex, false, [match.rowIndex]);
+  const segments = collectSegments();
+  updateSubtitlePreview(segments, [match.rowIndex]);
+  scrollSegmentRowIntoView(tr);
+  const textarea = tr.querySelector('textarea.text');
+  if (!textarea) return;
+  textarea.focus({ preventScroll: true });
+  const start = Math.max(0, Math.min(textarea.value.length, match.start));
+  const end = Math.max(start, Math.min(textarea.value.length, start + match.length));
+  textarea.setSelectionRange(start, end);
+  resizeSegmentRow(tr, true);
+}
+
+function applyEditorSnapshot(snapshot, selectedIndex) {
+  speakerNameMap = cloneSpeakerNames(snapshot.speakerNames);
+  renderSegments(snapshot.segments, { syncSpeakerNames: false });
+  clearSearchMatchHighlight();
+  searchCursor = null;
+  if (snapshot.segments.length) {
+    const nextIndex = selectedIndex >= 0 && selectedIndex < snapshot.segments.length
+      ? selectedIndex
+      : Math.min(selectedIndex, snapshot.segments.length - 1);
+    setSelectedSegment(Math.max(0, nextIndex));
+  }
+  syncEditorDirtyFromDOM();
+}
+
+function undoEditor() {
+  if (!currentJob || workbench.classList.contains('is-hidden')) return;
+  commitPendingEditorHistory();
+  if (editorHistoryIndex <= 0) return;
+  const selected = currentSelectedSegmentIndex();
+  editorHistoryIndex -= 1;
+  applyEditorSnapshot(editorHistory[editorHistoryIndex], selected);
+  updateEditorHistoryControls();
+}
+
+function redoEditor() {
+  if (!currentJob || workbench.classList.contains('is-hidden')) return;
+  if (editorHistoryIndex < 0 || editorHistoryIndex >= editorHistory.length - 1) return;
+  const selected = currentSelectedSegmentIndex();
+  editorHistoryIndex += 1;
+  applyEditorSnapshot(editorHistory[editorHistoryIndex], selected);
+  updateEditorHistoryControls();
+}
+
+function createUniqueSegmentId(segments) {
+  const usedIds = new Set(segments.map((segment) => String(segment.id || '')));
+  let maximum = 0;
+  for (const id of usedIds) {
+    const match = id.match(/^seg_(\d+)$/);
+    if (match) maximum = Math.max(maximum, Number(match[1]));
+  }
+  let next = maximum + 1;
+  let candidate = `seg_${String(next).padStart(4, '0')}`;
+  while (usedIds.has(candidate)) {
+    next += 1;
+    candidate = `seg_${String(next).padStart(4, '0')}`;
+  }
+  return candidate;
+}
+
+function normalizePlaybackTime(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 0;
+  return Math.max(0, Math.round(number * 1000) / 1000);
+}
+
+function finishSegmentMutation(segments, selectedIndex, statusKey, statusParams = {}, options = {}) {
+  renderSegments(segments, { syncSpeakerNames: false });
+  if (segments.length) {
+    const index = Math.max(0, Math.min(segments.length - 1, selectedIndex));
+    setSelectedSegment(index);
+    if (options.scroll) scrollSegmentRowIntoView(tbody.querySelectorAll('tr')[index]);
+    if (options.focusText) {
+      const textarea = tbody.querySelectorAll('tr')[index].querySelector('textarea.text');
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    }
+  }
+  recordEditorHistory();
+  syncEditorDirtyFromDOM();
+  setEditorStatus(statusKey, statusParams);
+}
+
+function addSegment() {
+  if (!currentJob) return;
+  commitPendingEditorHistory();
+  const segments = collectSegments();
+  const targetIndex = currentSelectedSegmentIndex();
+  const insertIndex = targetIndex >= 0 ? targetIndex + 1 : segments.length;
+  const base = targetIndex >= 0 ? segments[targetIndex] : null;
+  let start = base && Number.isFinite(base.end) && base.end >= 0
+    ? normalizePlaybackTime(base.end)
+    : normalizePlaybackTime(preview.currentTime);
+  const next = segments[insertIndex];
+  let end = normalizePlaybackTime(start + 2);
+  if (next && Number.isFinite(next.start) && next.start >= 0) {
+    if (next.start > start) {
+      end = Math.min(end, normalizePlaybackTime(next.start));
+      if (end <= start) end = normalizePlaybackTime(start + 0.01);
+    } else {
+      start = normalizePlaybackTime(next.start);
+      end = normalizePlaybackTime(start + 0.01);
+    }
+  }
+  const segment = {
+    id: createUniqueSegmentId(segments),
+    start,
+    end,
+    speaker: base ? base.speaker : '',
+    text: '',
+  };
+  segments.splice(insertIndex, 0, segment);
+  searchCursor = null;
+  clearSearchMatchHighlight();
+  finishSegmentMutation(segments, insertIndex, 'editor.rowAdded', {}, { scroll: true, focusText: true });
+}
+
+function deleteSelectedSegment() {
+  if (!currentJob) return;
+  commitPendingEditorHistory();
+  const segments = collectSegments();
+  const targetIndex = currentSelectedSegmentIndex();
+  if (targetIndex < 0) {
+    setEditorStatus('editor.selectRowFirst', {}, { kind: 'error' });
+    return;
+  }
+  segments.splice(targetIndex, 1);
+  searchCursor = null;
+  clearSearchMatchHighlight();
+  finishSegmentMutation(
+    segments,
+    Math.min(targetIndex, segments.length - 1),
+    'editor.rowDeleted'
+  );
+}
+
+function splitSelectedSegmentAtPlayback() {
+  if (!currentJob) return;
+  commitPendingEditorHistory();
+  const segments = collectSegments();
+  const targetIndex = currentSelectedSegmentIndex();
+  const segment = segments[targetIndex];
+  if (!segment) {
+    setEditorStatus('editor.selectRowFirst', {}, { kind: 'error' });
+    return;
+  }
+  const splitTime = normalizePlaybackTime(preview.currentTime);
+  if (
+    !Number.isFinite(segment.start)
+    || !Number.isFinite(segment.end)
+    || segment.start < 0
+    || segment.end <= segment.start
+    || splitTime <= segment.start
+    || splitTime >= segment.end
+  ) {
+    setEditorStatus('editor.splitInvalid', {}, { kind: 'error' });
+    return;
+  }
+  const ratio = (splitTime - segment.start) / (segment.end - segment.start);
+  const text = String(segment.text || '');
+  const cut = Math.max(0, Math.min(text.length, Math.round(text.length * ratio)));
+  const firstText = text.slice(0, cut).trimEnd();
+  const secondText = text.slice(cut).trimStart();
+  const trailing = {
+    id: createUniqueSegmentId(segments),
+    start: splitTime,
+    end: segment.end,
+    speaker: segment.speaker,
+    text: secondText,
+  };
+  segment.end = splitTime;
+  segment.text = firstText;
+  segments.splice(targetIndex + 1, 0, trailing);
+  searchCursor = null;
+  clearSearchMatchHighlight();
+  finishSegmentMutation(segments, targetIndex + 1, 'editor.rowSplit', { time: formatTimecode(splitTime) }, {
+    scroll: true,
+    focusText: true,
+  });
+}
+
+function mergeSelectedWithNext() {
+  if (!currentJob) return;
+  commitPendingEditorHistory();
+  const segments = collectSegments();
+  const targetIndex = currentSelectedSegmentIndex();
+  const first = segments[targetIndex];
+  const second = segments[targetIndex + 1];
+  if (!first || !second) {
+    setEditorStatus('editor.mergeUnavailable', {}, { kind: 'error' });
+    return;
+  }
+  const firstValid = Number.isFinite(first.start) && Number.isFinite(first.end) && first.start >= 0 && first.end > first.start;
+  const secondValid = Number.isFinite(second.start) && Number.isFinite(second.end) && second.start >= 0 && second.end > second.start;
+  if (!firstValid || !secondValid) {
+    setEditorStatus('editor.mergeInvalid', {}, { kind: 'error' });
+    return;
+  }
+  const firstText = String(first.text || '').trimEnd();
+  const secondText = String(second.text || '').trimStart();
+  first.end = Math.max(first.end, second.end);
+  first.text = firstText && secondText ? `${firstText}\n${secondText}` : firstText || secondText;
+  if (!first.speaker) first.speaker = second.speaker;
+  segments.splice(targetIndex + 1, 1);
+  searchCursor = null;
+  clearSearchMatchHighlight();
+  finishSegmentMutation(segments, targetIndex, 'editor.rowsMerged', {}, { scroll: true });
+}
+
+function setSelectedSegmentTime(attribute) {
+  if (!currentJob) return;
+  commitPendingEditorHistory();
+  const segments = collectSegments();
+  const targetIndex = currentSelectedSegmentIndex();
+  if (!segments[targetIndex]) {
+    setEditorStatus('editor.selectRowFirst', {}, { kind: 'error' });
+    return;
+  }
+  const time = normalizePlaybackTime(preview.currentTime);
+  segments[targetIndex][attribute] = time;
+  searchCursor = null;
+  clearSearchMatchHighlight();
+  finishSegmentMutation(
+    segments,
+    targetIndex,
+    attribute === 'start' ? 'editor.startUpdated' : 'editor.endUpdated',
+    { time: formatTimecode(time) }
+  );
+}
+
+function subtitleSearchMatches(query) {
+  if (!query) return [];
+  const matches = [];
+  const expression = new RegExp(escapeRegularExpression(query), 'gi');
+  for (const [rowIndex, segment] of collectSegments().entries()) {
+    const text = String(segment.text || '');
+    expression.lastIndex = 0;
+    let match = expression.exec(text);
+    while (match) {
+      matches.push({ rowIndex, start: match.index, length: match[0].length });
+      match = expression.exec(text);
+    }
+  }
+  return matches;
+}
+
+function findSubtitleMatch(direction) {
+  const query = subtitleFindInput.value;
+  if (!query) {
+    setEditorStatus('editor.findEmpty', {}, { kind: 'error' });
+    return null;
+  }
+  const matches = subtitleSearchMatches(query);
+  if (!matches.length) {
+    searchCursor = null;
+    clearSearchMatchHighlight();
+    setEditorStatus('editor.noMatches', { query }, { kind: 'error' });
+    return null;
+  }
+  let target = null;
+  if (searchCursor && searchCursor.query === query) {
+    if (direction > 0) {
+      target = matches.find((match) => (
+        match.rowIndex > searchCursor.rowIndex
+        || (
+          match.rowIndex === searchCursor.rowIndex
+          && match.start >= searchCursor.start + Math.max(1, searchCursor.length)
+        )
+      ));
+      if (!target) target = matches[0];
+    } else {
+      const preceding = matches.filter((match) => (
+        match.rowIndex < searchCursor.rowIndex
+        || (match.rowIndex === searchCursor.rowIndex && match.start < searchCursor.start)
+      ));
+      target = preceding.length ? preceding[preceding.length - 1] : matches[matches.length - 1];
+    }
+  } else {
+    target = direction > 0 ? matches[0] : matches[matches.length - 1];
+  }
+  searchCursor = { query, ...target };
+  selectSearchMatch(target);
+  const position = matches.findIndex((match) => (
+    match.rowIndex === target.rowIndex && match.start === target.start
+  ));
+  setEditorStatus('editor.matchStatus', { current: position + 1, total: matches.length });
+  return target;
+}
+
+function replaceCurrentSubtitleMatch() {
+  if (!currentJob) return;
+  commitPendingEditorHistory();
+  const query = subtitleFindInput.value;
+  if (!query) {
+    setEditorStatus('editor.findEmpty', {}, { kind: 'error' });
+    return;
+  }
+  const segments = collectSegments();
+  const cursor = searchCursor && searchCursor.query === query ? searchCursor : findSubtitleMatch(1);
+  if (!cursor) return;
+  const segment = segments[cursor.rowIndex];
+  const currentText = segment ? String(segment.text || '') : '';
+  if (
+    !segment
+    || cursor.length !== query.length
+    || currentText.slice(cursor.start, cursor.start + cursor.length).toLowerCase() !== query.toLowerCase()
+  ) {
+    const nextMatch = findSubtitleMatch(1);
+    if (!nextMatch) return;
+    replaceCurrentSubtitleMatch();
+    return;
+  }
+  const replacement = subtitleReplaceInput.value;
+  segment.text = currentText.slice(0, cursor.start) + replacement + currentText.slice(cursor.start + cursor.length);
+  renderSegments(segments, { syncSpeakerNames: false });
+  setSelectedSegment(cursor.rowIndex);
+  recordEditorHistory();
+  syncEditorDirtyFromDOM();
+  selectSearchMatch({
+    rowIndex: cursor.rowIndex,
+    start: cursor.start,
+    length: replacement.length,
+  });
+  searchCursor = {
+    query,
+    rowIndex: cursor.rowIndex,
+    start: cursor.start,
+    length: replacement.length,
+  };
+  setEditorStatus('editor.replacedOne');
+}
+
+function escapeRegularExpression(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function replaceAllSubtitleMatches() {
+  if (!currentJob) return;
+  commitPendingEditorHistory();
+  const query = subtitleFindInput.value;
+  if (!query) {
+    setEditorStatus('editor.findEmpty', {}, { kind: 'error' });
+    return;
+  }
+  const segments = collectSegments();
+  const replacement = subtitleReplaceInput.value;
+  const expression = new RegExp(escapeRegularExpression(query), 'gi');
+  let replaced = 0;
+  let firstChanged = -1;
+  for (const [index, segment] of segments.entries()) {
+    const text = String(segment.text || '');
+    segment.text = text.replace(expression, () => {
+      replaced += 1;
+      return replacement;
+    });
+    if (firstChanged < 0 && segment.text !== text) firstChanged = index;
+  }
+  if (!replaced) {
+    setEditorStatus('editor.noMatches', { query }, { kind: 'error' });
+    return;
+  }
+  searchCursor = null;
+  clearSearchMatchHighlight();
+  finishSegmentMutation(segments, firstChanged, 'editor.replacedAll', { count: replaced }, {
+    scroll: firstChanged >= 0,
+  });
+}
+
+function replaceSpeakerEverywhere() {
+  if (!currentJob) return;
+  commitPendingEditorHistory();
+  const source = batchSpeakerTarget.value;
+  const replacement = batchSpeakerReplacement.value.trim();
+  if (!source) {
+    setEditorStatus('editor.speakerNone', {}, { kind: 'error' });
+    return;
+  }
+  if (!replacement) {
+    setEditorStatus('editor.speakerReplacementRequired', {}, { kind: 'error' });
+    return;
+  }
+  if (source === replacement) {
+    setEditorStatus('editor.speakerUnchanged', {}, { kind: 'error' });
+    return;
+  }
+  const segments = collectSegments();
+  let firstChanged = -1;
+  let changed = 0;
+  for (const [index, segment] of segments.entries()) {
+    if (segment.speaker !== source) continue;
+    segment.speaker = replacement;
+    if (firstChanged < 0) firstChanged = index;
+    changed += 1;
+  }
+  if (!changed) {
+    setEditorStatus('editor.speakerNone', {}, { kind: 'error' });
+    return;
+  }
+  const sourceName = speakerNameMap[source];
+  if (sourceName && !speakerNameMap[replacement]) {
+    speakerNameMap[replacement] = sourceName;
+  }
+  delete speakerNameMap[source];
+  batchSpeakerReplacement.value = '';
+  searchCursor = null;
+  clearSearchMatchHighlight();
+  finishSegmentMutation(segments, firstChanged, 'editor.speakerReplaced', { count: changed }, {
+    scroll: firstChanged >= 0,
+  });
 }
 
 function resetVideoStage() {
@@ -1450,8 +2260,9 @@ function setActiveSegment(index, shouldScroll, activeIndexes) {
     tr.classList.toggle('active', active);
     tr.classList.toggle('overlap', overlap && !active);
     resizeSegmentRow(tr, active);
-    if (active && shouldScroll) scrollSegmentRowIntoView(tr);
+    if (active && shouldScroll && followPlaybackToggle.checked) scrollSegmentRowIntoView(tr);
   }
+  updateSegmentActionControls();
   return true;
 }
 
@@ -1472,13 +2283,20 @@ function segmentContainsTime(segment, time) {
 function assignOverlapLanes(segments) {
   const lanes = new Array(segments.length).fill(0);
   const laneEnds = [];
-  const indexed = segments.map((segment, index) => ({ segment, index })).sort((a, b) => {
-    const startDiff = Number(a.segment.start) - Number(b.segment.start);
-    if (startDiff) return startDiff;
-    const endDiff = Number(a.segment.end) - Number(b.segment.end);
-    if (endDiff) return endDiff;
-    return a.index - b.index;
-  });
+  const indexed = segments
+    .map((segment, index) => ({ segment, index }))
+    .filter(({ segment }) => {
+      const start = Number(segment.start);
+      const end = Number(segment.end);
+      return Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start;
+    })
+    .sort((a, b) => {
+      const startDiff = Number(a.segment.start) - Number(b.segment.start);
+      if (startDiff) return startDiff;
+      const endDiff = Number(a.segment.end) - Number(b.segment.end);
+      if (endDiff) return endDiff;
+      return a.index - b.index;
+    });
 
   for (const item of indexed) {
     const start = Number(item.segment.start);
@@ -1658,6 +2476,9 @@ function refreshLocalizedUI() {
     if (EDIT_STATES.has(currentJob.status)) {
       updateEditorChrome(currentJob, { preserveNotice: true });
       renderSpeakerMap(collectSegments());
+      validateEditorSegments();
+      renderEditorStatus();
+      updateSegmentActionControls();
       updateSubtitlePreview();
     } else {
       showProcessing(currentJob);

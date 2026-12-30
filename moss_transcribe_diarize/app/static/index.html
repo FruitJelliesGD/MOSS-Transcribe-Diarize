@@ -147,18 +147,91 @@
               </div>
               <div id="previewError" class="error preview-error is-hidden" role="alert"></div>
             </div>
-            <div class="table-wrap">
-              <table class="subtitle-table">
-                <thead>
-                  <tr>
-                    <th class="time" data-i18n="segments.start">开始</th>
-                    <th class="time" data-i18n="segments.end">结束</th>
-                    <th class="speaker" data-i18n="segments.speaker">说话人</th>
-                    <th data-i18n="segments.subtitle">字幕</th>
-                  </tr>
-                </thead>
-                <tbody id="segments"></tbody>
-              </table>
+            <div class="subtitle-editor">
+              <div
+                id="subtitleEditorToolbar"
+                class="editor-toolbar"
+                role="toolbar"
+                data-i18n-aria-label="editor.toolbar"
+              >
+                <div class="toolbar-group">
+                  <button
+                    id="undoSubtitle"
+                    class="small ghost"
+                    type="button"
+                    data-i18n="editor.undo"
+                    data-i18n-title="editor.undoShortcut"
+                  >撤销</button>
+                  <button
+                    id="redoSubtitle"
+                    class="small ghost"
+                    type="button"
+                    data-i18n="editor.redo"
+                    data-i18n-title="editor.redoShortcut"
+                  >重做</button>
+                </div>
+                <div class="toolbar-group">
+                  <button id="addSegment" class="small ghost" type="button" data-i18n="editor.addRow">添加行</button>
+                  <button id="deleteSegment" class="small ghost" type="button" data-i18n="editor.deleteRow">删除行</button>
+                  <button id="splitSegment" class="small ghost" type="button" data-i18n="editor.splitAtPlayback">在播放处拆分</button>
+                  <button id="mergeSegment" class="small ghost" type="button" data-i18n="editor.mergeNext">与下一行合并</button>
+                </div>
+                <div class="toolbar-group">
+                  <button id="startAtPlayback" class="small ghost" type="button" data-i18n="editor.startAtPlayback">开始设为播放时间</button>
+                  <button id="endAtPlayback" class="small ghost" type="button" data-i18n="editor.endAtPlayback">结束设为播放时间</button>
+                </div>
+                <label class="inline-toggle" title="" data-i18n-title="editor.followPlaybackHint">
+                  <input id="followPlayback" type="checkbox" checked />
+                  <span data-i18n="editor.followPlayback">跟随播放</span>
+                </label>
+              </div>
+              <div
+                class="editor-find-row"
+                role="search"
+                data-i18n-aria-label="editor.findToolbar"
+              >
+                <input
+                  id="subtitleFind"
+                  class="find-input"
+                  type="search"
+                  autocomplete="off"
+                  data-i18n-placeholder="editor.findPlaceholder"
+                  data-i18n-aria-label="editor.findLabel"
+                />
+                <button id="findPrevious" class="small ghost" type="button" data-i18n="editor.findPrevious">上一个</button>
+                <button id="findNext" class="small ghost" type="button" data-i18n="editor.findNext">下一个</button>
+                <input
+                  id="subtitleReplace"
+                  class="replace-input"
+                  type="text"
+                  autocomplete="off"
+                  data-i18n-placeholder="editor.replacePlaceholder"
+                  data-i18n-aria-label="editor.replaceLabel"
+                />
+                <button id="replaceOne" class="small ghost" type="button" data-i18n="editor.replaceCurrent">替换</button>
+                <button id="replaceAll" class="small ghost" type="button" data-i18n="editor.replaceAll">全部替换</button>
+                <span id="editorStatus" class="editor-status" role="status" aria-live="polite"></span>
+              </div>
+              <div
+                id="editorValidation"
+                class="editor-validation"
+                role="status"
+                aria-live="polite"
+                hidden
+              ></div>
+              <div class="table-wrap">
+                <table class="subtitle-table">
+                  <thead>
+                    <tr>
+                      <th class="time" data-i18n="segments.start">开始</th>
+                      <th class="time" data-i18n="segments.end">结束</th>
+                      <th class="speaker" data-i18n="segments.speaker">说话人</th>
+                      <th data-i18n="segments.subtitle">字幕</th>
+                    </tr>
+                  </thead>
+                  <tbody id="segments"></tbody>
+                </table>
+              </div>
             </div>
           </div>
           <div class="inspector">
@@ -185,6 +258,20 @@
             <div class="group">
               <label data-i18n="speaker.names">说话人名称</label>
               <div id="speakerMap" class="speaker-map"></div>
+              <div class="speaker-batch">
+                <label for="batchSpeakerTarget" data-i18n="editor.batchSpeakerTitle">批量替换说话人</label>
+                <div class="speaker-batch-fields">
+                  <select id="batchSpeakerTarget" data-i18n-aria-label="editor.batchSpeakerSource"></select>
+                  <input
+                    id="batchSpeakerReplacement"
+                    type="text"
+                    autocomplete="off"
+                    data-i18n-placeholder="editor.batchSpeakerPlaceholder"
+                    data-i18n-aria-label="editor.batchSpeakerReplacement"
+                  />
+                </div>
+                <button id="batchSpeakerApply" class="small ghost" type="button" data-i18n="editor.batchSpeakerApply">替换全部字幕行</button>
+              </div>
             </div>
             <div class="group">
               <div class="row">
