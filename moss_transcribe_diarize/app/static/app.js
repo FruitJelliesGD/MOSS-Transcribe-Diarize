@@ -216,6 +216,17 @@ function markEditorDirty() {
   setEditorDirty(true);
 }
 
+function confirmDiscardUnsavedChanges() {
+  if (!editorDirty) return true;
+  return window.confirm(t('confirm.discardUnsavedChanges'));
+}
+
+window.addEventListener('beforeunload', (event) => {
+  if (!editorDirty) return;
+  event.preventDefault();
+  event.returnValue = '';
+});
+
 decodingSelect.addEventListener('change', updateDecodingControls);
 localeSelect.addEventListener('change', async () => {
   localeSelect.disabled = true;
@@ -227,8 +238,8 @@ localeSelect.addEventListener('change', async () => {
   }
 });
 
-newTaskBtn.addEventListener('click', () => showImportView({ clearDraft: true }));
-openNewBtn.addEventListener('click', () => showImportView({ clearDraft: true }));
+newTaskBtn.addEventListener('click', openImportViewFromUser);
+openNewBtn.addEventListener('click', openImportViewFromUser);
 refreshJobsBtn.addEventListener('click', () => refreshJobs());
 sidebarToggleBtn.addEventListener('click', () => {
   setSidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'));
@@ -245,7 +256,7 @@ jobListEl.addEventListener('click', async (event) => {
     return;
   }
   const item = event.target.closest('[data-job-id]');
-  if (item) await selectJob(item.dataset.jobId);
+  if (item) await selectJobFromUser(item.dataset.jobId);
 });
 
 fileInput.addEventListener('change', () => {
@@ -315,7 +326,7 @@ renderBtn.addEventListener('click', async () => {
 });
 
 rerunBtn.addEventListener('click', () => {
-  if (currentJob) showRerunDraft(currentJob);
+  if (currentJob) openRerunDraftFromUser(currentJob);
 });
 
 preview.addEventListener('timeupdate', syncActiveSegment);
@@ -451,6 +462,13 @@ async function selectJob(jobId) {
   renderCurrentJob(currentJob);
 }
 
+async function selectJobFromUser(jobId) {
+  if (currentJob && currentJob.id === jobId) return;
+  if (!confirmDiscardUnsavedChanges()) return;
+  setEditorDirty(false);
+  await selectJob(jobId);
+}
+
 function renderCurrentJob(job, options = {}) {
   renderJobList();
   if (EDIT_STATES.has(job.status)) showEditor(job, options);
@@ -465,6 +483,11 @@ function showImportView(options = {}) {
   if (!options.preserveError) clearImportError();
   setVisible(importView);
   renderJobList();
+}
+
+function openImportViewFromUser() {
+  if (!confirmDiscardUnsavedChanges()) return;
+  showImportView({ clearDraft: true });
 }
 
 function resetImportMode() {
@@ -592,6 +615,12 @@ function showRerunDraft(job) {
   renderJobList();
 }
 
+function openRerunDraftFromUser(job) {
+  if (!confirmDiscardUnsavedChanges()) return;
+  showRerunDraft(job);
+  setEditorDirty(false);
+}
+
 async function startRerunDraft() {
   if (!rerunDraftJob) return;
   const source = rerunDraftJob;
@@ -635,6 +664,13 @@ function setVisible(view) {
 async function deleteJob(jobId) {
   const job = jobs.find((item) => item.id === jobId);
   if (job && RUNNING_STATES.has(job.status)) return;
+  const targetJob = job || (currentJob && currentJob.id === jobId ? currentJob : null);
+  const name = (targetJob && targetJob.media_name) || jobId || 'input.media';
+  const hasUnsavedChanges = currentJob && currentJob.id === jobId && editorDirty;
+  const messageKey = hasUnsavedChanges
+    ? 'confirm.deleteJobWithUnsavedChanges'
+    : 'confirm.deleteJob';
+  if (!window.confirm(t(messageKey, { name }))) return;
   const res = await fetch(apiUrl(`api/jobs/${jobId}`), { method: 'DELETE' });
   if (!res.ok) return;
   if (currentJob && currentJob.id === jobId) {
