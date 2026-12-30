@@ -17,6 +17,13 @@
       data-i18n="model.loading"
       data-i18n-aria-label="model.runtimeLabel"
     >模型信息加载中</div>
+    <div
+      id="taskStatusSummary"
+      class="task-status-summary"
+      role="list"
+      aria-label="任务状态统计"
+      data-i18n-aria-label="jobs.summary.label"
+    ></div>
     <div class="header-actions">
       <span id="runtime" class="pill" data-i18n="runtime.checking">检测中</span>
       <select
@@ -165,6 +172,7 @@
           <div id="processName"></div>
           <div id="processMeta" class="meta" style="margin-top:8px"></div>
           <div id="processProgress" class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="processBar" class="bar"></div></div>
+          <div id="processEta" class="process-eta is-hidden" role="status" aria-live="polite"></div>
           <div id="processError" class="error"></div>
           <div class="actions" style="margin-top:14px">
             <button id="cancelJob" class="ghost" data-i18n="actions.cancelJob" hidden>取消任务</button>
