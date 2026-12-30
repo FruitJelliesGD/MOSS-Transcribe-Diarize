@@ -2446,7 +2446,6 @@ function handleWaveformHover(event) {
   }
   waveformTooltipEl.textContent = text;
   waveformTooltipEl.classList.remove('is-hidden');
-  waveformTooltipEl.title = text;
   drawWaveform();
 }
 
@@ -2598,8 +2597,6 @@ function validateSegmentRow(tr, index) {
   const invalid = issues.length > 0;
   startInput.setAttribute('aria-label', `${t('segments.start')} ${index + 1}`);
   endInput.setAttribute('aria-label', `${t('segments.end')} ${index + 1}`);
-  startInput.title = formatTimecode(start);
-  endInput.title = formatTimecode(end);
   speakerInput.setAttribute('aria-label', `${t('segments.speaker')} ${index + 1}`);
   textInput.setAttribute('aria-label', `${t('segments.subtitle')} ${index + 1}`);
   tr.classList.toggle('invalid', invalid);
