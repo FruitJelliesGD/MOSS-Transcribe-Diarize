@@ -26,9 +26,12 @@ const newTaskBtn = document.querySelector('#newTask');
 const refreshJobsBtn = document.querySelector('#refreshJobs');
 const sidebarToggleBtn = document.querySelector('#sidebarToggle');
 const deleteCurrentBtn = document.querySelector('#deleteCurrent');
+const cancelCurrentBtn = document.querySelector('#cancelJob');
+const rerunFromProcessingBtn = document.querySelector('#rerunFromProcessing');
 const openNewBtn = document.querySelector('#openNew');
 const saveBtn = document.querySelector('#save');
 const renderBtn = document.querySelector('#render');
+const cancelRenderBtn = document.querySelector('#cancelRender');
 const rerunBtn = document.querySelector('#rerun');
 const saveStatusEl = document.querySelector('#saveStatus');
 const importView = document.querySelector('#importView');
@@ -61,6 +64,7 @@ let jobs = [];
 let currentJob = null;
 let rerunDraftJob = null;
 let pollTimer = null;
+let refreshJobsSequence = 0;
 let ffmpegAvailable = false;
 let activeSegmentIndex = -1;
 let activeSegmentIndexesKey = null;
@@ -247,6 +251,15 @@ sidebarToggleBtn.addEventListener('click', () => {
 deleteCurrentBtn.addEventListener('click', async () => {
   if (currentJob) await deleteJob(currentJob.id);
 });
+cancelCurrentBtn.addEventListener('click', async () => {
+  if (currentJob) await cancelJob(currentJob.id, cancelCurrentBtn);
+});
+rerunFromProcessingBtn.addEventListener('click', () => {
+  if (currentJob) showRerunDraft(currentJob);
+});
+cancelRenderBtn.addEventListener('click', async () => {
+  if (currentJob) await cancelJob(currentJob.id, cancelRenderBtn);
+});
 
 jobListEl.addEventListener('click', async (event) => {
   const deleteButton = event.target.closest('[data-delete-id]');
@@ -396,9 +409,11 @@ for (const id of ['fontSize', 'marginV', 'showSpeaker', 'speakerColors']) {
 }
 
 async function refreshJobs(options = {}) {
+  const sequence = ++refreshJobsSequence;
   const res = await fetch(apiUrl('api/jobs'), { cache: 'no-store' });
   if (!res.ok) return;
   const data = await res.json();
+  if (sequence !== refreshJobsSequence) return;
   jobs = data.jobs || [];
   renderJobList();
   if (currentJob) {
@@ -505,16 +520,37 @@ function showProcessingPlaceholder(name) {
   processMetaEl.textContent = t('processing.preparing');
   processBarEl.style.width = '2%';
   processErrorEl.textContent = '';
+  cancelCurrentBtn.hidden = true;
+  cancelCurrentBtn.disabled = true;
+  rerunFromProcessingBtn.hidden = true;
   setVisible(processingView);
 }
 
 function showProcessing(job) {
-  processTitleEl.textContent = t(job.status === 'failed' ? 'processing.failed' : 'processing.transcribing');
+  const running = RUNNING_STATES.has(job.status);
+  const rerunnable = job.status === 'failed' || job.status === 'cancelled';
+  processTitleEl.textContent = t(
+    job.status === 'failed'
+      ? 'processing.failed'
+      : job.status === 'cancelled'
+        ? 'processing.cancelled'
+        : 'processing.transcribing'
+  );
   processNameEl.textContent = job.media_name || 'input.media';
-  processMetaEl.textContent = jobSummary(job);
+  processMetaEl.textContent = job.status === 'cancelled'
+    ? t('processing.cancelledDetail')
+    : jobSummary(job);
   processBarEl.style.width = `${Math.round((job.progress || 0) * 100)}%`;
-  processErrorEl.textContent = job.error || truncationWarning(job);
-  deleteCurrentBtn.disabled = RUNNING_STATES.has(job.status);
+  processErrorEl.textContent = job.status === 'cancelled'
+    ? ''
+    : job.error || truncationWarning(job);
+  deleteCurrentBtn.disabled = running;
+  cancelCurrentBtn.hidden = !running;
+  cancelCurrentBtn.disabled = !running;
+  cancelCurrentBtn.textContent = t('actions.cancelJob');
+  rerunFromProcessingBtn.hidden = !rerunnable;
+  rerunFromProcessingBtn.disabled = !rerunnable;
+  rerunFromProcessingBtn.textContent = t('actions.rerun');
   setVisible(processingView);
 }
 
@@ -549,6 +585,9 @@ function updateEditorChrome(job, options = {}) {
   renderBtn.textContent = job.status === 'rendering'
     ? t('actions.burning')
     : ffmpegAvailable ? t('actions.burnVideo') : t('actions.ffmpegUnavailable');
+  cancelRenderBtn.hidden = job.status !== 'rendering';
+  cancelRenderBtn.disabled = job.status !== 'rendering';
+  cancelRenderBtn.textContent = t('actions.cancelBurn');
   updateRerunAction(job);
   setSaveState(editorDirty ? 'dirty' : 'saved', editorDirty ? 'save.dirty' : 'save.saved');
   renderDownloads(job.status);
@@ -685,6 +724,40 @@ async function deleteJob(jobId) {
     showImportView();
   }
   await refreshJobs({ keepSelection: true });
+}
+
+async function cancelJob(jobId, button) {
+  if (!currentJob || currentJob.id !== jobId || !RUNNING_STATES.has(currentJob.status)) return false;
+  button.disabled = true;
+  processErrorEl.textContent = '';
+  try {
+    const res = await fetch(apiUrl(`api/jobs/${jobId}/cancel`), { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      const message = localizedError(data, 'errors.cancelFailed');
+      await refreshJobs({ keepSelection: true });
+      if (!currentJob) {
+        setImportError(data, 'errors.cancelFailed');
+      } else if (!workbench.classList.contains('is-hidden')) {
+        setLocalizedTaskNotice(data, 'errors.cancelFailed');
+      } else {
+        processErrorEl.textContent = message;
+      }
+      button.disabled = false;
+      return false;
+    }
+    currentJob = data;
+    renderCurrentJob(data);
+    await refreshJobs({ keepSelection: true });
+    return true;
+  } catch (err) {
+    processErrorEl.textContent = t('errors.cancelFailed');
+    if (!workbench.classList.contains('is-hidden')) {
+      setTaskNoticeKey('errors.cancelFailed', 'error');
+    }
+    button.disabled = false;
+    return false;
+  }
 }
 
 async function saveSegments() {

@@ -104,7 +104,9 @@
           <div class="progress"><div id="processBar" class="bar"></div></div>
           <div id="processError" class="error"></div>
           <div class="actions" style="margin-top:14px">
+            <button id="cancelJob" class="ghost" data-i18n="actions.cancelJob" hidden>取消任务</button>
             <button id="deleteCurrent" data-i18n="actions.deleteJob">删除任务</button>
+            <button id="rerunFromProcessing" class="ghost" data-i18n="actions.rerun" hidden>重新转写</button>
             <button id="openNew" data-i18n="actions.newJob">新建任务</button>
           </div>
         </div>
@@ -143,6 +145,7 @@
               <div id="taskParams" class="meta task-meta"></div>
               <div id="taskNotice" class="task-notice is-hidden"></div>
               <button id="render" class="warn primary-action" data-i18n="actions.burnVideo">烧录视频</button>
+              <button id="cancelRender" class="ghost" data-i18n="actions.cancelBurn" hidden>取消烧录</button>
               <div class="secondary-actions">
                 <div>
                   <button id="save" class="primary is-hidden" data-i18n="actions.saveChanges">保存修改</button>

@@ -11,6 +11,7 @@ from typing import Any
 
 import soundfile as sf
 
+from moss_transcribe_diarize.cancellation import CancellationToken
 from moss_transcribe_diarize.inference_utils import DEFAULT_PROMPT, load_audio_item
 
 from .model_runner import StatusCallback, TranscriptionResult, generation_progress
@@ -58,12 +59,17 @@ class VllmRunner:
         decoding: str = "greedy",
         temperature: float | None = None,
         status_callback: StatusCallback | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> TranscriptionResult:
         del max_length
         started = time.time()
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if status_callback is not None:
             status_callback("loading_model", 0.05, None)
         wav_bytes = _media_to_wav_bytes(audio_path)
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if status_callback is not None:
             status_callback("transcribing", 0.25, None)
 
@@ -82,7 +88,10 @@ class VllmRunner:
             file_bytes=wav_bytes,
             status_callback=status_callback,
             max_new_tokens=max_new_tokens,
+            cancel_token=cancel_token,
         )
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         text = _extract_transcription_text(response)
         usage = response.get("usage") or {}
         generated_tokens = int(usage.get("completion_tokens") or 0)
@@ -139,6 +148,7 @@ class VllmRunner:
         file_bytes: bytes,
         status_callback: StatusCallback | None = None,
         max_new_tokens: int | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> dict[str, Any]:
         boundary = f"----mtd-{uuid.uuid4().hex}"
         body = _multipart_body(
@@ -154,15 +164,22 @@ class VllmRunner:
             headers["Authorization"] = f"Bearer {self.api_key}"
         request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
                 content_type_header = response.headers.get("Content-Type", "")
                 if "text/event-stream" in content_type_header:
                     return _consume_sse_transcription(
                         response,
                         status_callback=status_callback,
                         max_new_tokens=max_new_tokens,
+                        cancel_token=cancel_token,
                     )
                 raw = response.read().decode("utf-8")
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
                 try:
                     return json.loads(raw)
                 except json.JSONDecodeError:
@@ -250,12 +267,15 @@ def _consume_sse_transcription(
     *,
     status_callback: StatusCallback | None,
     max_new_tokens: int | None,
+    cancel_token: CancellationToken | None = None,
 ) -> dict[str, Any]:
     parts: list[str] = []
     usage: dict[str, int] = {}
     finish_reason: str | None = None
 
     for raw_line in response:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         line = raw_line.decode("utf-8", errors="replace").strip()
         if not line.startswith("data:"):
             continue
@@ -292,4 +312,6 @@ def _consume_sse_transcription(
             if isinstance(content, str) and content:
                 parts.append(content)
 
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     return {"text": "".join(parts), "usage": usage, "finish_reason": finish_reason}
