@@ -95,6 +95,7 @@
     .muted { color: var(--muted); font-size: 13px; }
     .meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
     .error { color: var(--coral); font-size: 13px; overflow-wrap: anywhere; }
+    .error.notice { color: var(--teal); }
     .warning { color: #9b5a00; font-size: 12px; overflow-wrap: anywhere; }
     .save-status {
       font-size: 12px;
@@ -394,6 +395,43 @@
       padding: 0 10px 10px;
       border-top: 1px solid var(--line);
     }
+    .drop-zone {
+      display: grid;
+      gap: 10px;
+      padding: 14px;
+      border: 1px dashed #b9b2a5;
+      border-radius: 8px;
+      background: #fffdfa;
+      transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+    }
+    .drop-zone.is-dragging {
+      border-color: var(--teal);
+      background: #edf7f4;
+      box-shadow: 0 0 0 3px rgba(0, 125, 119, 0.12);
+    }
+    .drop-zone-copy {
+      display: grid;
+      gap: 3px;
+    }
+    .drop-zone-copy strong {
+      font-size: 13px;
+      font-weight: 650;
+    }
+    .drop-zone-copy span {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .drop-zone input[type="file"] {
+      min-width: 0;
+      background: white;
+    }
+    .file-info {
+      min-height: 18px;
+      margin-top: 8px;
+      color: var(--muted);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .process-panel .progress { margin: 16px 0 8px; }
     .workbench {
@@ -635,4 +673,11 @@
       .view, .workbench { height: auto; }
       .editor-grid { grid-template-columns: 1fr; }
       .inspector { border-left: 0; padding-left: 0; }
+    }
+    @media (max-width: 600px) {
+      .center-view { padding: 16px; }
+      .row { grid-template-columns: 1fr; }
+      .center-view .actions button {
+        flex: 1 1 140px;
+      }
     }
