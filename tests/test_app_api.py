@@ -281,6 +281,8 @@ class AppApiTest(unittest.TestCase):
             self.assertEqual(running["status"], "transcribing")
             self.assertEqual(running["usage"]["generated_tokens"], 3)
             self.assertEqual(running["usage"]["max_new_tokens"], 5)
+            self.assertGreater(running["usage"]["elapsed_sec"], 0)
+            self.assertGreater(running["usage"]["tokens_per_sec"], 0)
             self.assertGreater(running["progress"], 0.4)
             self.assertLess(running["progress"], 0.55)
 
@@ -293,6 +295,11 @@ class AppApiTest(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(finished["status"], "waiting_review")
             self.assertEqual(finished["usage"]["generated_tokens"], 5)
+            self.assertGreater(finished["usage"]["elapsed_sec"], 0)
+            self.assertAlmostEqual(
+                finished["usage"]["tokens_per_sec"],
+                finished["usage"]["generated_tokens"] / finished["usage"]["elapsed_sec"],
+            )
 
     def test_cancel_queued_job_skips_runner(self):
         from fastapi.testclient import TestClient

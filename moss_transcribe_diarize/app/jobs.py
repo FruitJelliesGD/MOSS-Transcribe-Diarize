@@ -141,6 +141,13 @@ class JobRecord:
             "prompt_tokens": self.prompt_len,
             "generated_tokens": self.generated_tokens,
             "max_new_tokens": self.max_new_tokens,
+            "tokens_per_sec": (
+                self.generated_tokens / self.elapsed_sec
+                if self.generated_tokens is not None
+                and self.elapsed_sec is not None
+                and self.elapsed_sec > 0
+                else None
+            ),
             "possibly_truncated": self.truncated,
             "complete": self.status in {"waiting_review", "rendering", "done"} and not self.truncated,
             "windows_total": self.windows_total,
@@ -569,6 +576,7 @@ class JobManager:
         try:
             self._assert_job_active(job, token)
             self._cleanup_longform_workdirs(job)
+            started_at = time.time()
 
             def update(status: str, progress: float | None, generated_tokens: int | None = None) -> None:
                 with self._state_lock:
@@ -577,6 +585,7 @@ class JobManager:
                         job.generated_tokens = 0
                     if generated_tokens is not None:
                         job.generated_tokens = generated_tokens
+                    job.elapsed_sec = max(0.0, time.time() - started_at)
                     save = generated_tokens is None or self._should_save_live_progress(job.id)
                     self._set_status(
                         job,
@@ -613,6 +622,7 @@ class JobManager:
                 job.attempts = result.attempts
                 job.retries = result.retries
                 job.truncated = result.finish_reason == "length"
+                job.elapsed_sec = result.elapsed_sec
             self._set_status(job, "postprocessing", 0.88, error=None, cancel_token=token)
             self._assert_job_active(job, token)
             job.raw_transcript_path.write_text(result.text, encoding="utf-8")
@@ -624,7 +634,6 @@ class JobManager:
             with self._state_lock:
                 self._assert_job_active(job, token)
                 job.prompt_len = result.prompt_len
-                job.elapsed_sec = result.elapsed_sec
             self._set_status(job, "waiting_review", 0.95, error=None, cancel_token=token)
         except TaskCancelled:
             self._finish_cancelled(job, token)
